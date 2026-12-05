@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Interactive local install/update; optional explicitly requested GitHub update.
+# Interactive local install; installed copy updates from GitHub by default.
 set -Eeuo pipefail
 umask 022
 [[ $EUID -eq 0 ]] || { echo 'Run install.sh as root.' >&2; exit 1; }
@@ -17,15 +17,24 @@ id bitrix >/dev/null 2>&1 || error 'User bitrix not found'
 BitrixGroup=$(id -gn bitrix)
 PHPBin=$(realpath "$(command -v php)")
 SourceDir=${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-$ScriptDir}
-Remote=no; Disable=no
-case "${1:-}" in '') ;; --github) Remote=yes;; --disable-cron) Disable=yes;; *) error 'Usage: install.sh [--github | --disable-cron]';; esac
+Remote=no; Disable=no; Installed=no
+if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" && -f "$ScriptDir/bitrix_redis_cleanup.log" ]]; then Installed=yes; fi
+case "${1:-}" in
+    '') if [[ "$Installed" == yes && -z "${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-}" ]]; then Remote=yes; fi;;
+    --github) Remote=yes;; # compatibility with the first installer
+    --disable-cron) Disable=yes;;
+    *) error 'Usage: install.sh [--disable-cron]';;
+esac
 [[ $# -le 1 ]] || error 'Too many arguments'
-Default=/usr/scripts/bitrix_redis_cleanup
-# Installed copy uses its own directory. An extracted release uses the standard path.
-if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" ]]; then Default=$ScriptDir; fi
-Default=${BITRIX_REDIS_CLEANUP_INSTALL_DIR:-$Default}
-read -r -p "Installation directory [$Default]: " InstallDir
-InstallDir=${InstallDir:-$Default}; InstallDir=${InstallDir%/}
+if [[ -n "${BITRIX_REDIS_CLEANUP_INSTALL_DIR:-}" ]]; then
+    InstallDir=$BITRIX_REDIS_CLEANUP_INSTALL_DIR
+elif [[ "$Installed" == yes ]]; then
+    InstallDir=$ScriptDir
+else
+    read -r -p "Installation directory (Enter = $ScriptDir): " InstallDir
+    InstallDir=${InstallDir:-$ScriptDir}
+fi
+InstallDir=${InstallDir%/}
 [[ "$InstallDir" =~ ^/[a-zA-Z0-9_./-]+$ && "$InstallDir" != '/' && "$(realpath -ms -- "$InstallDir")" == "$InstallDir" ]] || error 'Use a canonical absolute path without spaces'
 [[ "$InstallDir" != /home/bitrix/www && "$InstallDir" != /home/bitrix/www/* ]] || error 'Do not install in the webroot'
 [[ "$PHPBin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || error 'Unsupported PHP path'
@@ -48,7 +57,7 @@ if [[ "$Remote" == yes ]]; then
     command -v curl >/dev/null && command -v tar >/dev/null || error 'curl and tar required'
     TempDir=$(mktemp -d); archive=$TempDir/source.tar.gz; SourceDir=$TempDir/source; mkdir "$SourceDir"
     URL=https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.tar.gz
-    echo "Downloading $URL (review remote release before approving root installation)"
+    echo "Downloading $URL (review remote source before approving root installation)"
     curl --fail --location --show-error --silent --retry 2 -o "$archive" "$URL"
     # Only extract named files, never archive paths, links or arbitrary tree entries.
     for name in "${Files[@]}"; do tar -xOzf "$archive" "bitrix-redis-cleanup-main/$name" > "$SourceDir/$name" || error "Missing remote file $name"; done
@@ -71,6 +80,7 @@ printf 'Runtime: state/, bitrix_redis_cleanup.log, bitrix_redis_cleanup.log.1 (e
 if [[ -f "$InstallDir/cleanup.php" ]]; then echo 'Pilot cleanup.php will be left untouched; no cron entry will use it.'; fi
 ask 'Apply installation/update and runtime permissions?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
+runuser -u bitrix -- test -x "$InstallDir" || error "User bitrix cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
 # Stage all changes and verify content before replacing program files.
 for name in "${Chosen[@]}"; do
     tmp=$(mktemp "$InstallDir/.new.XXXXXXXX"); Staged+=("$tmp")
@@ -105,14 +115,11 @@ if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     echo 'Managed cron already exists. Current configuration:'; cat -- "$CronFile"
 fi
 if ask 'Configure/replace automatic CHILD index cleanup in cron (writes to Redis)?'; then
-    read -r -p 'Minute [15]: ' minute; minute=${minute:-15}
-    read -r -p 'Hour [2]: ' hour; hour=${hour:-2}
-    read -r -p 'Day of week (0=Sunday, 1=Monday ... 6=Saturday, *=daily) [*]: ' dow; dow=${dow:-\*}
-    [[ "$minute" =~ ^[0-9]{1,2}$ && "$hour" =~ ^[0-9]{1,2}$ ]] || error 'Invalid cron time'
-    (( 10#$minute <= 59 && 10#$hour <= 23 )) || error 'Invalid cron time'
-    [[ "$dow" == '*' || "$dow" =~ ^[0-6]$ ]] || error 'Invalid day of week'
-    minute=$((10#$minute)); hour=$((10#$hour))
-    echo "Schedule: $minute $hour * * $dow (server timezone), up to 30 min each run."
+    read -r -p 'Daily cleanup time [02:15]: ' schedule; schedule=${schedule:-02:15}
+    [[ "$schedule" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || error 'Use HH:MM (24-hour clock)'
+    hour=$((10#${BASH_REMATCH[1]})); minute=$((10#${BASH_REMATCH[2]}))
+    (( minute <= 59 && hour <= 23 )) || error 'Invalid cron time'
+    echo "Schedule: $minute $hour * * * (server timezone), up to 30 min each run."
     echo 'Only v1.1 child indexes; parent/legacy jobs are never scheduled.'
     if ask 'Enable this schedule?'; then
         [[ -d /etc/cron.d && ! -L /etc/cron.d ]] || error '/etc/cron.d missing or unsafe'
@@ -122,7 +129,7 @@ if ask 'Configure/replace automatic CHILD index cleanup in cron (writes to Redis
             echo "# install_dir=$InstallDir"
             echo 'SHELL=/bin/bash'
             echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-            printf '%s %s * * %s bitrix %s %s/bitrix_redis_cleanup.php --root=%s --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$dow" "$PHPBin" "$InstallDir" "$BitrixRoot"
+            printf '%s %s * * * bitrix %s %s/bitrix_redis_cleanup.php --root=%s --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$PHPBin" "$InstallDir" "$BitrixRoot"
         } > "$CronTmp"
         chown root:root "$CronTmp"; chmod 0644 "$CronTmp"; mv -fT "$CronTmp" "$CronFile"; CronTmp=''
         echo "Cron configured: $CronFile"
