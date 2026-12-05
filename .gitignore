@@ -4,3 +4,6 @@
 /cleanup.php
 /cleanup.php.bak.*
 /.new.*
+/config.json
+/compatibility.json
+/.profile-*

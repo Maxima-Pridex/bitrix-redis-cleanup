@@ -12,10 +12,10 @@ trap cleanup EXIT
 error(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ask(){ local response; read -r -p "$1 [y/N]: " response || error 'Confirmation unavailable'; [[ "$response" =~ ^([yY]|[yY][eE][sS])$ ]]; }
 [[ -t 0 ]] || error 'Interactive terminal required'
-for tool in php sha256sum stat install runuser realpath mktemp flock; do command -v "$tool" >/dev/null || error "Missing command: $tool"; done
-id bitrix >/dev/null 2>&1 || error 'User bitrix not found'
-BitrixGroup=$(id -gn bitrix)
+for tool in php sha256sum stat install runuser realpath mktemp flock timeout; do command -v "$tool" >/dev/null || error "Missing command: $tool"; done
 PHPBin=$(realpath "$(command -v php)")
+TimeoutBin=$(realpath "$(command -v timeout)")
+[[ "$TimeoutBin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || error 'Unsupported timeout path'
 SourceDir=${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-$ScriptDir}
 Remote=no; Disable=no; Installed=no
 if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" && -f "$ScriptDir/bitrix_redis_cleanup.log" ]]; then Installed=yes; fi
@@ -48,9 +48,34 @@ if [[ "$Disable" == yes ]]; then
     if ask 'Remove the managed cron job?'; then rm -- "$CronFile"; echo 'Cron removed. Files/logs/state retained.'; fi
     exit 0
 fi
-DefaultRoot=/home/bitrix/www
-read -r -p "Bitrix document root [$DefaultRoot]: " BitrixRoot
-BitrixRoot=${BitrixRoot:-$DefaultRoot}; BitrixRoot=${BitrixRoot%/}
+Config=$InstallDir/config.json
+if [[ -e "$Config" || -L "$Config" ]]; then
+    [[ -f "$Config" && ! -L "$Config" && $(stat -c %u -- "$Config") == 0 && $(stat -c %h -- "$Config") == 1 ]] || error 'Unsafe config.json'
+    ConfigMode=$(stat -c %a -- "$Config"); (( (8#$ConfigMode & 0022) == 0 )) || error 'Unsafe config permissions'
+fi
+config_value(){
+    [[ -f "$Config" ]] || return 0
+    "$PHPBin" -r '$c=json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR); if(!is_array($c))exit(1); if(array_key_exists($argv[2],$c)){if(!is_string($c[$argv[2]])||$c[$argv[2]]==="")exit(1); echo $c[$argv[2]];}' "$Config" "$1"
+}
+BitrixRoot=$(config_value root) || error 'Invalid config root'
+RunUser=$(config_value user) || error 'Invalid config user'
+if [[ -z "$BitrixRoot" ]]; then
+    read -r -p 'Bitrix document root [/home/bitrix/www]: ' BitrixRoot
+    BitrixRoot=${BitrixRoot:-/home/bitrix/www}
+fi
+if [[ -z "$RunUser" ]]; then
+    if [[ -d "$InstallDir/state" && -f "$InstallDir/bitrix_redis_cleanup.log" ]]; then
+        RunUser=$(stat -c %U -- "$InstallDir/bitrix_redis_cleanup.log")
+        echo "Existing runtime user: $RunUser"
+    else
+        read -r -p 'Runtime user [bitrix]: ' RunUser
+        RunUser=${RunUser:-bitrix}
+    fi
+fi
+[[ "$RunUser" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] && id "$RunUser" >/dev/null 2>&1 || error 'Invalid runtime user'
+[[ $(id -u "$RunUser") != 0 ]] || error 'Runtime user must not be root'
+BitrixGroup=$(id -gn "$RunUser")
+BitrixRoot=${BitrixRoot%/}
 [[ "$BitrixRoot" =~ ^/[a-zA-Z0-9_./-]+$ && "$BitrixRoot" != '/' && "$(realpath -ms -- "$BitrixRoot")" == "$BitrixRoot" ]] || error 'Use a canonical absolute Bitrix root without spaces'
 [[ "$InstallDir" != "$BitrixRoot" && "$InstallDir" != "$BitrixRoot/"* ]] || error 'Do not install inside the webroot'
 if [[ "$Remote" == yes ]]; then
@@ -76,11 +101,10 @@ for name in "${Files[@]}"; do
     elif [[ $(hash_file "$target") != $(hash_file "$SourceDir/$name") ]]; then printf '  CHANGED    %s\n' "$name"; Chosen+=("$name")
     else printf '  UNCHANGED  %s\n' "$name"; fi
 done
-printf 'Runtime: state/, bitrix_redis_cleanup.log, bitrix_redis_cleanup.log.1 (existing contents preserved).\n'
-if [[ -f "$InstallDir/cleanup.php" ]]; then echo 'Pilot cleanup.php will be left untouched; no cron entry will use it.'; fi
+printf 'Runtime: config.json, compatibility.json, state/, logs (existing contents preserved).\n' 
 ask 'Apply installation/update and runtime permissions?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
-runuser -u bitrix -- test -x "$InstallDir" || error "User bitrix cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
+runuser -u "$RunUser" -- test -x "$InstallDir" || error "User $RunUser cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
 # Stage all changes and verify content before replacing program files.
 for name in "${Chosen[@]}"; do
     tmp=$(mktemp "$InstallDir/.new.XXXXXXXX"); Staged+=("$tmp")
@@ -96,44 +120,64 @@ done
 chmod 755 -- "$InstallDir/install.sh"
 state=$InstallDir/state
 [[ ! -L "$state" && ( ! -e "$state" || -d "$state" ) ]] || error 'Unsafe state path'
-install -d -m 0750 -o bitrix -g "$BitrixGroup" -- "$state"
+install -d -m 0750 -o "$RunUser" -g "$BitrixGroup" -- "$state"
 for name in bitrix_redis_cleanup.log bitrix_redis_cleanup.log.1; do
     f=$InstallDir/$name
     [[ ! -L "$f" && ( ! -e "$f" || -f "$f" ) ]] || error "Unsafe log path: $f"
     if [[ -e "$f" && $(stat -c %h -- "$f") != 1 ]]; then error "Unsafe log hard link: $f"; fi
-    if [[ ! -e "$f" ]]; then install -m 0640 -o bitrix -g "$BitrixGroup" /dev/null "$f"; else chown bitrix:"$BitrixGroup" -- "$f"; chmod 0640 -- "$f"; fi
+    if [[ ! -e "$f" ]]; then install -m 0640 -o "$RunUser" -g "$BitrixGroup" /dev/null "$f"; else chown "$RunUser":"$BitrixGroup" -- "$f"; chmod 0640 -- "$f"; fi
 done
-# Never enroll an incompatible or inaccessible profile into cron.
-runuser -u bitrix -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" --self-test
-if ! runuser -u bitrix -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" "--root=$BitrixRoot" --check; then
-    echo 'Installed, but compatibility check failed. Cron not changed.' >&2; exit 1
+# Root-owned settings: only add missing keys. Never execute Bitrix settings as root.
+ConfigTmp=$(mktemp "$InstallDir/.new.XXXXXXXX"); Staged+=("$ConfigTmp")
+"$PHPBin" -r '$p=$argv[1];$c=is_file($p)?json_decode(file_get_contents($p),true,512,JSON_THROW_ON_ERROR):[];if(!is_array($c))exit(1);$c += ["root"=>$argv[2],"user"=>$argv[3]];echo json_encode($c,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR),PHP_EOL;' "$Config" "$BitrixRoot" "$RunUser" > "$ConfigTmp"
+if [[ ! -f "$Config" ]] || ! "$PHPBin" -r '$c=json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR);exit(isset($c["root"],$c["user"])?0:1);' "$Config"; then
+    chmod 0644 "$ConfigTmp"; mv -fT -- "$ConfigTmp" "$Config"
+fi
+# Never enroll an unknown core; a local profile can only be seeded from reviewed hashes.
+ProfileStatus=0
+"$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" "--prepare-profile=$BitrixRoot" || ProfileStatus=$?
+runuser -u "$RunUser" -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" --self-test
+if [[ $ProfileStatus != 0 ]] || ! runuser -u "$RunUser" -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" "--root=$BitrixRoot" --check; then
+    echo 'Installed, but compatibility not approved. Diagnostics only; cron not changed. Apply will fail closed.' >&2; exit 1
 fi
 echo 'Compatibility check passed. Run diagnostics before enabling recurring deletion.'
+DefaultTime=02:15
+Existing=no
 if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     [[ -f "$CronFile" && ! -L "$CronFile" ]] || error 'Unsafe cron file'
     grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
-    echo 'Managed cron already exists. Current configuration:'; cat -- "$CronFile"
+    # Recognize the daily schedule generated by our previous installer.
+    OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' "$CronFile")
+    [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
+    DefaultTime=$OldSchedule; Existing=yes
 fi
-if ask 'Configure/replace automatic CHILD index cleanup in cron (writes to Redis)?'; then
-    read -r -p 'Daily cleanup time [02:15]: ' schedule; schedule=${schedule:-02:15}
+write_cron(){
+    local schedule=$1 hour minute
     [[ "$schedule" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || error 'Use HH:MM (24-hour clock)'
     hour=$((10#${BASH_REMATCH[1]})); minute=$((10#${BASH_REMATCH[2]}))
     (( minute <= 59 && hour <= 23 )) || error 'Invalid cron time'
-    echo "Schedule: $minute $hour * * * (server timezone), up to 30 min each run."
-    echo 'Only v1.1 child indexes; parent/legacy jobs are never scheduled.'
-    if ask 'Enable this schedule?'; then
-        [[ -d /etc/cron.d && ! -L /etc/cron.d ]] || error '/etc/cron.d missing or unsafe'
-        CronTmp=$(mktemp /etc/cron.d/.bitrix-redis-cleanup.XXXXXXXX)
-        {
-            echo '# Managed by bitrix-redis-cleanup/install.sh'
-            echo "# install_dir=$InstallDir"
-            echo 'SHELL=/bin/bash'
-            echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-            printf '%s %s * * * bitrix %s %s/bitrix_redis_cleanup.php --root=%s --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$PHPBin" "$InstallDir" "$BitrixRoot"
-        } > "$CronTmp"
-        chown root:root "$CronTmp"; chmod 0644 "$CronTmp"; mv -fT "$CronTmp" "$CronFile"; CronTmp=''
-        echo "Cron configured: $CronFile"
-        if command -v systemctl >/dev/null && ! systemctl is-active --quiet crond; then echo 'WARNING: crond is not active (check systemctl status crond).'; fi
+    [[ -d /etc/cron.d && ! -L /etc/cron.d ]] || error '/etc/cron.d missing or unsafe'
+    CronTmp=$(mktemp /etc/cron.d/.bitrix-redis-cleanup.XXXXXXXX)
+    {
+        echo '# Managed by bitrix-redis-cleanup/install.sh'
+        echo "# install_dir=$InstallDir"
+        echo 'SHELL=/bin/bash'
+        echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
+    } > "$CronTmp"
+    chown root:root "$CronTmp"; chmod 0644 "$CronTmp"; mv -fT "$CronTmp" "$CronFile"; CronTmp=''
+    echo "Cron configured: $CronFile (daily $schedule, server timezone)"
+    if command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then echo 'WARNING: cron service not active.'; fi
+}
+if [[ "$Existing" == yes ]]; then
+    schedule=$DefaultTime
+    if ask "Change existing daily cleanup time ($DefaultTime)?"; then
+        read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
     fi
+    # The approved update refreshes the command while retaining the schedule.
+    write_cron "$schedule"
+elif ask 'Enable automatic daily CHILD index cleanup (writes to Redis)?'; then
+    read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
+    write_cron "$schedule"
 else echo 'Cron unchanged.'; fi
-printf 'Installation complete. Diagnostic command:\nrunuser -u bitrix -- %s %s/bitrix_redis_cleanup.php --root=%s --limit=1000 --seconds=60\n' "$PHPBin" "$InstallDir" "$BitrixRoot"
+printf 'Installation complete. Diagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"

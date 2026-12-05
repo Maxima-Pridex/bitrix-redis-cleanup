@@ -2,19 +2,17 @@
 
 [Русский](README.md)
 
-CLI utility for cleaning stale Redis cache indexes in self-hosted Bitrix24 and 1C-Bitrix. No Bitrix core changes; cache values and user sessions are not deleted.
+A standalone utility for cleaning stale Redis cache indexes in self-hosted Bitrix24 and 1C-Bitrix. It does not modify the kernel or delete cached payloads or user sessions. Persistent `IL:` sets may retain references to expired cache keys; the utility atomically checks and removes stale references.
 
-Non-expiring `IL:` sets may retain references to expired cache data. The utility checks references and atomically removes stale set members using Redis.
+## Requirements and compatibility
 
-## Requirements
+Linux, PHP CLI 8.0+, phpredis supporting the configured serializer and compression, and Redis with SCAN, SSCAN, EVAL, SREM and UNLINK. A standalone unauthenticated Redis instance over a Unix socket or TCP; Redis cache with `full_clean` disabled and a separate session prefix. Additional settings files, custom engines, clusters and authentication are not supported.
 
-- Linux, PHP CLI 8.x, phpredis 6.3.0 with igbinary and LZ4, Redis 7.2.17.
-- Redis cache via Unix socket, db0, serializer=2, default LZ4, `full_clean` disabled.
-- Supported index formats: `v1.1` (current), `v1` (legacy).
+Connection settings, database, cache SID, session prefix, serializer and compression are resolved from `.settings.php` and standard Bitrix Redis connection defaults. The source format is detected; known `v1.1` and legacy `v1` indexes are supported. Exact Redis/phpredis versions are not required.
 
-The cache SID, socket and session prefix are read from `.settings.php`. Core compatibility is checked against SHA-256 hashes of three cache/session implementation files. Processing stops on changed source, unsupported configuration or versions. Do not bypass these checks without reviewing the new format. Disable automatic cleanup during core updates.
+To permit deletion, the installer creates a local `compatibility.json` only from a known core profile. Source token fingerprints ignore ordinary comments and whitespace. Code changes or unknown profiles block deletion, but allow diagnostics of known formats when the connection profile is supported. A new profile requires developer review; do not remove the profile to bypass protection. Disable cleanup during kernel upgrades.
 
-## Installation
+## Install and update
 
 Download the [main branch archive](https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.zip), extract it to a trusted directory and run as root:
 
@@ -22,67 +20,67 @@ Download the [main branch archive](https://github.com/avmaksimov/bitrix-redis-cl
 bash install.sh
 ```
 
-Choose an installation directory or press Enter to use the directory containing `install.sh`. Default document root: `/home/bitrix/www`. The installation directory and its ancestors must be root-owned, not group/world writable, and not symlinks. The bitrix user must be able to access the directory; do not install inside the webroot or an inaccessible `/root` directory.
+Choose the installation directory (Enter = beside the installer), Bitrix document root and runtime user (usually `bitrix`). The installation directory and its ancestors must be root-owned, not writable by group/others, and not symbolic links. The runtime user needs access to the directory and Redis. Do not install inside the webroot or an inaccessible `/root`.
 
-The installer compares file hashes, asks for confirmation, creates logs and state, and checks compatibility. Enable automatic cleanup only after manual verification.
+To update from GitHub, run `bash install.sh` from the installed directory. Files are compared by SHA-256 and changes require confirmation. No GitHub Release is required. `config.json`, compatibility profile, logs and traversal state are preserved. For a local update, extract the archive separately and specify the previous installation directory.
+
+When migrating from 1.0.0, use the **new** installer from a downloaded archive for the first update, specifying the existing installation directory. The old installer cannot create the compatibility profile. The 1.0.0 cursor is migrated only if the original profile, settings and Redis process identity match; otherwise traversal restarts.
 
 ## Usage
 
-Run from the installation directory:
+Run in the installation directory as the configured user (`bitrix` in examples):
 
 ```bash
-# Read-only diagnostics
+# Dry run
 runuser -u bitrix -- php bitrix_redis_cleanup.php
 
-# Bounded test cleanup
+# Compatibility check (exit 2: deletion not approved)
+runuser -u bitrix -- php bitrix_redis_cleanup.php --check
+
+# Trial cleanup
 runuser -u bitrix -- php bitrix_redis_cleanup.php --apply --limit=1000 --seconds=60
 
-# Resumable cleanup
+# Cleanup with saved cursor
 runuser -u bitrix -- php bitrix_redis_cleanup.php --apply --resume --limit=500000 --seconds=1800
 ```
 
-Ensure a current backup and low load before cleanup. Check site availability and sessions after a test run. Diagnostics should report `invalid=0` and `removed=0`.
+Before deletion, verify a current backup, diagnostic results (`invalid=0`, `removed=0`), portal availability and sessions. Run during low load.
 
 | Option | Purpose |
 |---|---|
-| `--apply` | Enable stale reference removal |
-| `--resume` | Continue from the saved cursor |
+| `--apply` | Enable deletion |
+| `--resume` | Save and resume cursor |
 | `--limit=N` | Index limit (default 1000) |
-| `--seconds=N` | Time limit (default 60 seconds) |
-| `--root=PATH` | Alternate document root |
-| `--check` | Compatibility check |
+| `--seconds=N` | Time limit (default 60 s) |
+| `--root=PATH` | Alternate site root for a one-off check |
 | `--help` | All options |
 
-SCAN/SSCAN, bounded Lua batches, pacing and a process lock limit interference. Bounds are checked after a SCAN page; `--resume` saves the cursor. `next_cursor=0` means traversal is complete. Changes to the profile, utility version or Redis run ID reset the cursor. Large sets are skipped, unknown formats stop deletion, and active RDB/AOF persistence defers work.
+SCAN/SSCAN, small atomic batches, pauses and a single-run lock limit impact. Limits are checked at SCAN page boundaries. `next_cursor=0` means traversal is complete. A profile change or Redis restart may reset the cursor. Large sets are skipped. Unknown member formats stop deletion; RDB/AOF background persistence defers work.
 
 ### Additional modes
 
-| Mode | Purpose |
-|---|---|
-| `--mode=children` | Stale references in v1.1 child indexes (default) |
-| `--mode=parents` | References to missing v1.1 child sets |
-| `--mode=legacy` | Known IL: index sets of the old v1 format |
+- `--mode=children` - v1.1 child indexes (default).
+- `--mode=parents` - references to missing child indexes.
+- `--mode=legacy` - known old v1 index sets.
 
-Diagnostics for `parents` and `legacy` can run online. Deletion requires a maintenance window with all cache writers stopped (web, agents, cron, CLI and other clients), a current backup and no parallel cleanup. For legacy cleanup, also confirm no old clients remain. `--maintenance` asserts these conditions; it does not stop services.
+Parents/legacy can be diagnosed online. Deletion requires offline maintenance with all cache writers stopped (web, agents, cron, CLI and other clients), a current backup and `--maintenance`. For legacy mode, also confirm no old-format clients remain. This option does not stop services itself.
 
 ```bash
-# Only after satisfying the maintenance conditions:
+# Only after fulfilling maintenance conditions:
 runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=legacy --apply --maintenance --resume
 runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=parents --apply --maintenance --resume
 ```
 
-Clean parent indexes after child indexes. Other formats, version keys, BL indexes, cleanup queues and sessions are not processed.
+Clean parents after children. Other formats, version keys, BL, internal queues and sessions are not processed.
 
-## Update and cron
+## Cron and logging
 
-Run `bash install.sh` from the installed directory. It downloads the current main branch, displays changes and asks for approval. A GitHub Release is not required. For an offline update, extract the archive separately and select the existing installation directory. Logs and checkpoints are preserved.
+The installer offers a daily cleanup time (02:15 by default, server timezone). Choose a time outside backups. Existing schedules are preserved unless a change is confirmed. Disable with `bash install.sh --disable-cron`.
 
-When configuring cron, choose a daily time (default 02:15, server time), avoiding backups. `/etc/cron.d/bitrix-redis-cleanup` runs as bitrix and processes only child indexes for up to 30 minutes or 500,000 indexes per run. Disable with `bash install.sh --disable-cron`. Existing schedules are preserved unless you approve a change.
+`/etc/cron.d/bitrix-redis-cleanup` runs child cleanup only. Internal limits are 30 minutes or 500,000 indexes; normal termination logs the reason and cursor. GNU timeout is an emergency guard at 32 minutes, followed by up to 15 seconds before forced termination. Its signal is reported to cron STDERR; a final PHP log entry is not guaranteed after forced termination.
 
-## Log
-
-`bitrix_redis_cleanup.log` is stored beside the utility; at 5 MiB the previous log is retained as `.log.1`. Entries include timestamps, mode, counters (human-readable and JSON), cursor, duration and Redis memory. `stop=time limit` and `stop=index limit` indicate normal completion, `stop=persistence busy` indicates deferred work, and `ERROR` indicates failure. Swap/RSS may not decrease immediately.
+`bitrix_redis_cleanup.log` is stored beside the utility, with rotation at 5 MiB to `.log.1`. It records the mode, counters, progress every five minutes, duration, Redis memory and termination reason. `stop=time limit` and `stop=index limit` are normal; `stop=persistence busy` means deferred work; `ERROR` indicates a failure. Errors also go to STDERR. Check the log after Bitrix updates.
 
 ## License
 
-MIT. Independent utility, not an official Bitrix module.
+MIT. Independent utility; not an official Bitrix module.

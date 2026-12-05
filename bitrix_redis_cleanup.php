@@ -2,7 +2,10 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
+const CURRENT_FORMAT = 'v1.1';
+const LEGACY_FORMAT = 'v1';
+// Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
 const HASHES = [
     'Data/Cache/KeyValueEngine.php' => '3a32850fd50da862d377ecf40ce476ad930dade58d82146dbe52d290f481c365',
     'Data/CacheEngineRedis.php' => '986c48e9cd51948b0d73c2170629eb82c96dca7fb9ee331a3542a7ceba6cd088',
@@ -35,7 +38,7 @@ function insist(bool $ok, string $reason): void { if (!$ok) throw new RuntimeExc
 function globLiteral(string $s): string { return strtr($s, ['\\'=>'\\\\','*'=>'\\*','?'=>'\\?','['=>'\\[',']'=>'\\]']); }
 function overlap(string $a, string $b): bool { return $a === '' || $b === '' || str_starts_with($a,$b) || str_starts_with($b,$a); }
 function prefixFor(string $sid, string $key, string $mode): ?string {
-    $version = $mode === 'legacy' ? 'v1' : 'v1.1';
+    $version = $mode === 'legacy' ? LEGACY_FORMAT : CURRENT_FORMAT;
     $end = match($mode) { 'children'=>'\|IL:\|[a-f0-9]{4}', 'parents'=>'\|IL:', 'legacy'=>'\|IL:(?:\|[a-f0-9]{4})?', default=>throw new RuntimeException('Invalid mode') };
     return preg_match('~\A('.preg_quote($sid.'|'.$version.'|','~').'[a-f0-9]{40})'.$end.'\z~D',$key,$m) === 1 ? $m[1] : null;
 }
@@ -45,10 +48,18 @@ function targetFor(string $prefix, mixed $decoded, string $mode): ?string {
     return preg_match('~\A'.preg_quote($prefix,'~').'\|/[a-f0-9]{2}/[a-f0-9]{32}\.php\z~D',$decoded) === 1 ? $decoded : null;
 }
 function matchFor(string $sid,string $mode): string {
-    return globLiteral($sid).match($mode) {'children'=>'|v1.1|*|IL:|*','parents'=>'|v1.1|*|IL:','legacy'=>'|v1|*',default=>throw new RuntimeException('Invalid mode')};
+    return globLiteral($sid).match($mode) {'children'=>'|'.CURRENT_FORMAT.'|*|IL:|*','parents'=>'|'.CURRENT_FORMAT.'|*|IL:','legacy'=>'|'.LEGACY_FORMAT.'|*',default=>throw new RuntimeException('Invalid mode')};
+}
+function localConfig(): array {
+    $file=__DIR__.'/config.json';
+    if (!file_exists($file) && !is_link($file)) return [];
+    insist(!is_link($file) && is_readable($file) && fileowner($file)===0 && (fileperms($file)&0022)===0,'Unsafe config.json');
+    $c=json_decode((string)file_get_contents($file),true,512,JSON_THROW_ON_ERROR);
+    insist(is_array($c) && is_string($c['root']??null) && is_string($c['user']??null),'Invalid config.json');
+    return $c;
 }
 function options(array $args): array {
-    $o=['root'=>'/home/bitrix/www','mode'=>'children','apply'=>false,'maintenance'=>false,'resume'=>false,'reset'=>false,'limit'=>1000,'seconds'=>60,'pause-us'=>1000,'page-pause-us'=>20000,'cursor'=>null,'check'=>false];
+    $o=['root'=>localConfig()['root']??'/home/bitrix/www' ,'mode'=>'children','apply'=>false,'maintenance'=>false,'resume'=>false,'reset'=>false,'limit'=>1000,'seconds'=>60,'pause-us'=>1000,'page-pause-us'=>20000,'cursor'=>null,'check'=>false];
     $seen=[];
     foreach($args as $arg) {
         if(preg_match('~^--(apply|maintenance|resume|reset|check)$~D',$arg,$m)) { $name=$m[1]; $v=true; }
@@ -66,45 +77,126 @@ function options(array $args): array {
     insist(!$o['check'] || (!$o['apply'] && !$o['resume'] && $o['cursor']===null),'--check is read-only and cannot resume');
     return $o;
 }
-function sourceCheck(string $root): void {
-    foreach(HASHES as $file=>$hash) {
-        $p=$root.'/bitrix/modules/main/lib/'.$file;
-        insist(is_readable($p) && hash_file('sha256',$p)===$hash,'Unreviewed source changed or missing: '.$file.'; apply disabled until a reviewed release');
+function tokenFingerprint(string $source): string {
+    $tokens=token_get_all($source); $normalized=[];
+    // __LINE__ and __halt_compiler can make formatting significant.
+    foreach($tokens as $t) if(is_array($t) && in_array($t[0],[T_LINE,T_HALT_COMPILER],true)) return hash('sha256',$source);
+    foreach($tokens as $t) {
+        if(is_array($t)) {
+            if(in_array($t[0],[T_WHITESPACE,T_COMMENT,T_DOC_COMMENT],true)) continue;
+            $normalized[]=[$t[0]===T_OPEN_TAG?'open':token_name($t[0]),$t[0]===T_OPEN_TAG?'<?php':$t[1]];
+        } else $normalized[]=$t;
     }
+    return hash('sha256',serialize($normalized));
+}
+function sourceSnapshot(string $root): array {
+    $raw=[]; $tokens=[]; $version=null;
+    $files=array_merge(array_keys(HASHES),['Data/RedisConnection.php','Data/Configurator/RedisConnectionConfigurator.php']);
+    foreach($files as $file) {
+        $p=$root.'/bitrix/modules/main/lib/'.$file;
+        insist(is_readable($p),'Missing source: '.$file);
+        $src=file_get_contents($p); insist(is_string($src),'Cannot read source: '.$file);
+        $raw[$file]=hash('sha256',$src); $tokens[$file]=tokenFingerprint($src);
+        if($file==='Data/Cache/KeyValueEngine.php') {
+            $code=''; foreach(token_get_all($src) as $t) if(!is_array($t)||!in_array($t[0],[T_WHITESPACE,T_COMMENT,T_DOC_COMMENT],true)) $code.=is_array($t)?$t[1]:$t;
+            if(preg_match_all('~\$this->sid\.=[\'"]\|(v[0-9]+(?:\.[0-9]+)*)[\'"];~',$code,$m)===1) $version=$m[1][0];
+        }
+    }
+    return ['raw'=>$raw,'tokens'=>$tokens,'format'=>$version];
+}
+function sourceUnchanged(string $root,array $snapshot): bool {
+    foreach($snapshot['raw'] as $file=>$hash) {
+        $p=$root.'/bitrix/modules/main/lib/'.$file;
+        if(!is_readable($p)||hash_file('sha256',$p)!==$hash) return false;
+    }
+    return true;
+}
+function reviewedRaw(array $snapshot): bool {
+    foreach(HASHES as $file=>$hash) if(($snapshot['raw'][$file]??null)!==$hash) return false;
+    return true;
+}
+function compatibility(string $root,array $snapshot): bool {
+    $f=__DIR__.'/compatibility.json';
+    if(!is_file($f)||is_link($f)||fileowner($f)!==0||(fileperms($f)&0022)!==0) return false;
+    $v=json_decode((string)file_get_contents($f),true);
+    return is_array($v) && ($v['schema']??null)===1 && ($v['root']??null)===$root
+        && ($v['format']??null)===CURRENT_FORMAT && $snapshot['format']===CURRENT_FORMAT
+        && ($v['tokens']??null)===$snapshot['tokens'];
+}
+function prepareProfile(string $root): int {
+    insist(function_exists('posix_geteuid') && posix_geteuid()===0,'Profile enrollment requires root');
+    $root=realpath($root); insist(is_string($root),'Invalid Bitrix root');
+    $snapshot=sourceSnapshot($root); $file=__DIR__.'/compatibility.json';
+    if(compatibility($root,$snapshot)){echo "Compatibility profile retained.\n";return 0;}
+    if(file_exists($file)||is_link($file)){echo "Compatibility profile differs; deletion remains disabled.\n";return 2;}
+    if(!reviewedRaw($snapshot)||$snapshot['format']!==CURRENT_FORMAT){echo "Unreviewed source profile; diagnostics only.\n";return 2;}
+    $tmp=tempnam(__DIR__,'.profile-'); insist(is_string($tmp),'Cannot stage profile');
+    try {
+        $data=json_encode(['schema'=>1,'root'=>$root,'format'=>CURRENT_FORMAT,'tokens'=>$snapshot['tokens']],JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR).PHP_EOL;
+        insist(file_put_contents($tmp,$data)===strlen($data) && chmod($tmp,0644),'Cannot write profile');
+        // Never overwrite an existing approval, including an unexpected link.
+        insist(link($tmp,$file),'Cannot publish profile');
+    } finally {unlink($tmp);}
+    echo "Compatibility profile initialized from reviewed source.\n";return 0;
 }
 function configCheck(string $root): array {
     foreach(['/bitrix/.settings_extra.php','/local/.settings.php','/local/.settings_extra.php'] as $extra) insist(!file_exists($root.$extra) && !is_link($root.$extra),'Additional settings detected; review required: '.$extra);
     $f=$root.'/bitrix/.settings.php'; insist(is_readable($f),'Missing .settings.php');
     $s=(static function($file){return require $file;})($f);
     $c=$s['cache']['value']??[]; $r=$c['redis']??[]; $session=$s['session']['value']['handlers']['general']??[];
-    $sid=$c['sid']??null; $socket=$r['host']??null; $sp=$session['keyPrefix']??'BX';
+    $sid=$c['sid']??null; $host=$r['host']??null; $sp=$session['keyPrefix']??'BX';
     insist(is_string($sid) && strlen($sid)>0 && strlen($sid)<=512 && !str_contains($sid,'|') && !preg_match('/[\x00-\x1f\x7f]/',$sid),'Unsupported cache SID');
-    insist(is_string($socket) && str_starts_with($socket,'/') && !str_contains($socket,"\0"),'Only Unix socket profile is supported');
-    insist(($c['type']??null)==='redis' && (int)($r['port']??-1)===0 && (int)($r['dbindex']??-1)===0 && (int)($c['serializer']??$r['serializer']??-1)===2 && empty($c['full_clean']),'Unsupported cache profile');
-    insist(!isset($c['compression']) && !isset($r['compression']) && !isset($c['compression_level']) && !isset($r['compression_level']),'Explicit compression settings require review');
-    insist(($session['type']??null)==='redis' && ($session['host']??null)===$socket && (int)($session['port']??-1)===0 && (int)($session['dbindex']??0)===0 && is_string($sp) && !overlap($sp,$sid.'|v1|') && !overlap($sp,$sid.'|v1.1|'),'Unsupported or overlapping session profile');
-    foreach([$r,$session] as $entry) foreach(['password','auth','username','user'] as $k) insist(empty($entry[$k]),'Authenticated Redis profile requires review');
-    return ['sid'=>$sid,'socket'=>$socket,'session_prefix'=>$sp,'settings_hash'=>hash_file('sha256',$f)];
+    insist(is_string($host) && $host!=='' && !preg_match('/[\x00-\x20\x7f]/',$host),'Invalid Redis host');
+    $port=integerSetting($r['port']??(str_starts_with($host,'/')?0:6379),0,65535,'port');
+    insist(str_starts_with($host,'/') ? $port===0 : ($port>0 && preg_match('/\A[a-zA-Z0-9.:-]+\z/D',$host)===1),'Unsupported Redis endpoint');
+    $db=integerSetting($r['dbindex']??0,0,65535,'dbindex');
+    insist(($c['type']??null)==='redis' && empty($c['full_clean']) && empty($r['servers']) && empty($c['servers']) && empty($r['prefix']) && empty($c['class_name']) && empty($c['className']),'Unsupported cache profile');
+    insist(($session['type']??null)==='redis' && is_string($sp) && !overlap($sp,$sid.'|'.LEGACY_FORMAT.'|') && !overlap($sp,$sid.'|'.CURRENT_FORMAT.'|'),'Unsupported or overlapping session profile');
+    foreach([$c,$r,$session] as $entry) foreach(['password','auth','username','user','servers','cluster','tls','context'] as $k) insist(empty($entry[$k]),'Unsupported Redis option: '.$k);
+    insist(!isset($s['connections']['value']['cache.redis']),'Explicit cache.redis connection requires review');
+    $serializer=$c['serializer']??$r['serializer']??(defined('Redis::SERIALIZER_IGBINARY')?Redis::SERIALIZER_IGBINARY:Redis::SERIALIZER_PHP);
+    $compression=$c['compression']??$r['compression']??(defined('Redis::COMPRESSION_LZ4')?Redis::COMPRESSION_LZ4:Redis::COMPRESSION_NONE);
+    $serializer=integerSetting($serializer,0,255,'serializer'); $compression=integerSetting($compression,0,255,'compression');
+    $level=integerSetting($c['compression_level']??$r['compression_level']??0,-100,100,'compression_level');
+    return ['sid'=>$sid,'host'=>$host,'port'=>$port,'db'=>$db,'session_prefix'=>$sp,'serializer'=>$serializer,'compression'=>$compression,'compression_level'=>$level,'settings_hash'=>hash_file('sha256',$f)];
+}
+function integerSetting(mixed $v,int $min,int $max,string $name): int {
+    insist((is_int($v)||(is_string($v)&&preg_match('/\A-?[0-9]{1,6}\z/D',$v)===1)) && (int)$v>=$min && (int)$v<=$max,'Invalid Redis '.$name);
+    return (int)$v;
 }
 function infoSection(Redis $r,string $name): array { $i=$r->info($name); insist(is_array($i),'INFO '.$name.' failed'); return $i; }
 function connectProfile(array $p): Redis {
-    insist(extension_loaded('redis') && phpversion('redis')==='6.3.0' && extension_loaded('igbinary'),'Unreviewed PHP Redis extension or missing igbinary');
-    $r=new Redis(); insist($r->connect($p['socket'],0,3.0,null,0,3.0),'Redis connect failed');
-    insist($r->select(0),'Cannot select db0');
+    insist(extension_loaded('redis'),'Missing PHP Redis extension');
+    foreach(['connect','select','setOption','getOption','rawCommand','info','_pack','_unpack','type','pttl'] as $method) insist(method_exists('Redis',$method),'Missing phpredis method: '.$method);
+    $r=new Redis(); insist($r->connect($p['host'],$p['port'],3.0,null,0,3.0),'Redis connect failed');
+    insist($r->select($p['db']),'Cannot select Redis database');
     insist($r->setOption(Redis::OPT_SERIALIZER,Redis::SERIALIZER_NONE) && $r->setOption(Redis::OPT_COMPRESSION,Redis::COMPRESSION_NONE),'Cannot set raw connection options');
-    insist((infoSection($r,'server')['redis_version']??null)==='7.2.17','Unreviewed Redis version');
     insist((infoSection($r,'replication')['role']??null)==='master','Redis is not primary');
+    $cluster=infoSection($r,'cluster')['cluster_enabled']??null; insist($cluster===0 || $cluster==='0','Redis cluster is unsupported or status unknown');
+    $commands=['SCAN','SSCAN','TYPE','PTTL','SCARD','SISMEMBER','EXISTS','SREM','UNLINK','EVAL'];
+    $cap=$r->rawCommand('COMMAND','INFO',...$commands);
+    insist(is_array($cap)&&count($cap)===count($commands),'Cannot verify Redis capabilities');
+    foreach($cap as $entry) insist(is_array($entry)&&count($entry)>0,'Redis command unavailable');
     return $r;
 }
-function decoder(): Redis {
-    $d=new Redis(); insist($d->setOption(Redis::OPT_SERIALIZER,Redis::SERIALIZER_IGBINARY) && $d->setOption(Redis::OPT_COMPRESSION,Redis::COMPRESSION_LZ4),'Cannot configure decoder');
+function decoder(array $p): Redis {
+    $d=new Redis();
+    insist($d->setOption(Redis::OPT_SERIALIZER,$p['serializer']) && $d->getOption(Redis::OPT_SERIALIZER)===$p['serializer'],'Unsupported serializer');
+    insist($d->setOption(Redis::OPT_COMPRESSION,$p['compression']) && $d->getOption(Redis::OPT_COMPRESSION)===$p['compression'],'Unsupported compression');
+    if($p['compression']!==Redis::COMPRESSION_NONE) insist($d->setOption(Redis::OPT_COMPRESSION_LEVEL,$p['compression_level']),'Unsupported compression level');
     $probe='bitrix-redis-cleanup: binary decoder test'; insist($d->_unpack($d->_pack($probe))===$probe,'Decoder round-trip failed'); return $d;
 }
-function stateRead(string $file,string $identity,bool $reset): string {
+function previousIdentity(string $root,array $p,string $run,string $mode,bool $apply,array $snapshot): ?string {
+    // Migrate a 1.0.0 checkpoint only for the exact old profile and Redis process.
+    if(!defined('Redis::COMPRESSION_LZ4')||!reviewedRaw($snapshot)||$p['port']!==0||$p['db']!==0||$p['serializer']!==2||$p['compression']!==Redis::COMPRESSION_LZ4||$p['compression_level']!==0) return null;
+    $old=['sid'=>$p['sid'],'socket'=>$p['host'],'session_prefix'=>$p['session_prefix'],'settings_hash'=>$p['settings_hash']];
+    return hash('sha256',json_encode(['1.0.0',HASHES,$root,$old,$run,$mode,$apply],JSON_THROW_ON_ERROR));
+}
+function stateRead(string $file,string $identity,bool $reset,?string $previous=null): string {
     if ($reset || !is_file($file)) return '0';
     $v=json_decode((string)file_get_contents($file),true,512,JSON_THROW_ON_ERROR);
     insist(is_array($v) && isset($v['identity'],$v['cursor']) && is_string($v['cursor']) && preg_match('~\A[0-9]{1,20}\z~D',$v['cursor'])===1,'Invalid checkpoint; use --resume --reset');
-    return $v['identity']===$identity ? $v['cursor'] : '0';
+    return ($v['identity']===$identity || ($previous!==null && $v['identity']===$previous)) ? $v['cursor'] : '0';
 }
 function stateWrite(string $file,string $identity,string $cursor): void {
     $tmp=tempnam(dirname($file),'.checkpoint-'); insist(is_string($tmp),'Cannot stage checkpoint');
@@ -169,15 +261,22 @@ function selfTest(): void {
     insist(fmtDuration(600.13)==='00:10:00.13' && fmtDuration(59.999)==='00:01:00.00' && fmtDuration(3661.25)==='01:01:01.25','duration format');
     insist(fmtBytes(60474496)==='57.67 MiB' && fmtBytes(-60474496,true)==='-57.67 MiB' && fmtBytes(1024,true)==='+1.00 KiB' && fmtBytes(null)==='unknown','memory format');
     insist(fmtStats(['indexes'=>180740,'invalid'=>0])==='indexes=180 740; invalid=0','stats format');
-    echo "Self-test OK (filters, option guards, checkpoints, log formatting; no Redis connection)\n";
+    insist(tokenFingerprint('<?php $a = 1; // comment')===tokenFingerprint('<?php $a=1;'),'comment/whitespace compatibility');
+    insist(tokenFingerprint('<?php $a=1;')!==tokenFingerprint('<?php $a=2;'),'semantic change detection');
+    insist(stateReadTestMigration(),'checkpoint migration');
+    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, formatting; no Redis connection)\n";
+}
+function stateReadTestMigration(): bool {
+    $f=tempnam(sys_get_temp_dir(),'brc-'); if($f===false)return false;
+    try{stateWrite($f,'old','123');return stateRead($f,'new',false,'old')==='123' && stateRead($f,'new',false,'wrong')==='0';}finally{unlink($f);}
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.0.0
+bitrix-redis-cleanup 1.1.0
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
-  --check       Validate source/config/connection/decoder only
+  --check       Validate source/config/connection/decoder only (exit 2 if not approved)
   --self-test   Local unit checks, no Redis
   --help        This help
 Default: dry-run, child indexes only. Parents/legacy apply requires offline maintenance.
@@ -186,29 +285,33 @@ HELP;
     echo PHP_EOL;
 }
 function main(array $args): int {
+    if(count($args)===1 && str_starts_with($args[0],'--prepare-profile=')) return prepareProfile(substr($args[0],18));
     if($args===['--help']) {help(); return 0;}
     if($args===['--self-test']) {selfTest();return 0;}
     $o=options($args); $start=microtime(true); $lock=null; $r=null; $s=null;
     try {
-        if(function_exists('posix_geteuid')) insist(posix_geteuid()!==0,'Run as bitrix, not root');
+        if(function_exists('posix_geteuid')) insist(posix_geteuid()!==0,'Run as configured unprivileged user, not root');
         insist(is_writable(__DIR__.'/bitrix_redis_cleanup.log') && is_writable(__DIR__.'/bitrix_redis_cleanup.log.1'),'Log files not writable; run installer');
         $lock=fopen(__DIR__.'/state/cleanup.lock','c'); insist(is_resource($lock) && flock($lock,LOCK_EX|LOCK_NB),'Another run is active or lock unavailable');
         $root=realpath($o['root']); insist(is_string($root),'Invalid Bitrix root');
-        sourceCheck($root); $p=configCheck($root); $r=connectProfile($p); $d=decoder();
+        insist(extension_loaded('redis'),'Missing PHP Redis extension');
+        $snapshot=sourceSnapshot($root); $approved=compatibility($root,$snapshot);
+        if(!$approved) {logLine('WARNING: source not approved; known-format diagnostics only',true); insist(!$o['apply'],'Deletion blocked until source compatibility is reviewed');}
+        $p=configCheck($root); $r=connectProfile($p); $d=decoder($p);
         $run=infoSection($r,'server')['run_id']??null; insist(is_string($run) && $run!=='','Redis run_id unavailable');
-        if($o['check']) {logLine('CHECK OK version='.VERSION.' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db=0 run_id='.$run);return 0;}
+        if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
         $mode=$o['mode']; $apply=$o['apply']; $sid=$p['sid'];
-        $id=hash('sha256',json_encode([VERSION,HASHES,$root,$p,$run,$mode,$apply],JSON_THROW_ON_ERROR));
+        $id=hash('sha256',json_encode(['scan-schema-1',$snapshot['tokens'],$root,$p,$run,$mode,$apply],JSON_THROW_ON_ERROR));
         $file=__DIR__.'/state/'.$mode.'-'.($apply?'apply':'dry').'.json';
-        $cursor=$o['resume']?stateRead($file,$id,$o['reset']):($o['cursor']??'0'); $initial=$cursor;
+        $cursor=$o['resume']?stateRead($file,$id,$o['reset'],$approved?previousIdentity($root,$p,$run,$mode,$apply,$snapshot):null):($o['cursor']??'0'); $initial=$cursor;
         $s=['indexes'=>0,'members'=>0,'absent'=>0,'live'=>0,'removed'=>0,'invalid'=>0,'large_skipped'=>0,'other_skipped'=>0,'pages'=>0,'legacy_candidates'=>0,'legacy_unlinked'=>0];
         $before=infoSection($r,'memory')['used_memory']??null;
         logLine('START version='.VERSION.' mode='.$mode.' '.($apply?'APPLY':'DRY-RUN').' cursor='.$cursor.' run_id='.$run.' used_memory_before='.$before.' ('.fmtBytes($before).')');
-        $stop='completed'; $lastCheckpoint=microtime(true);
+        $stop='completed'; $lastCheckpoint=microtime(true); $lastProgress=$lastCheckpoint;
         do {
             // Fail closed on a changed source/config. No automatic approval of new hashes.
             if($s['pages']%10===0) {
-                sourceCheck($root); insist(configCheck($root)===$p,'Settings changed during run');
+                insist(sourceUnchanged($root,$snapshot) && (!$apply || compatibility($root,$snapshot)),'Source changed during run'); insist(configCheck($root)===$p,'Settings changed during run');
                 insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during run');
                 $persist=infoSection($r,'persistence');
                 if(!empty($persist['rdb_bgsave_in_progress']) || !empty($persist['aof_rewrite_in_progress']) || !empty($persist['loading'])) {$stop='persistence busy';break;}
@@ -254,6 +357,7 @@ function main(array $args): int {
             }
             $cursor=(string)$page[0];++$s['pages'];
             if($o['resume'] && (microtime(true)-$lastCheckpoint>=5 || $cursor==='0')){stateWrite($file,$id,$cursor);$lastCheckpoint=microtime(true);}
+            if(microtime(true)-$lastProgress>=300){logLine('PROGRESS '.fmtStats($s).' ; duration='.fmtDuration(microtime(true)-$start).' ; cursor='.$cursor);$lastProgress=microtime(true);}
             if($cursor==='0')break;
             if($s['indexes']>=$o['limit']){$stop='index limit';break;}
             if(microtime(true)-$start>=$o['seconds']){$stop='time limit';break;}
