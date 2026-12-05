@@ -1,0 +1,6 @@
+/state/
+/*.log
+/*.log.1
+/cleanup.php
+/cleanup.php.bak.*
+/.new.*
