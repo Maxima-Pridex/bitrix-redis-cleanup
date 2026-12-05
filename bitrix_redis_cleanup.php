@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -35,6 +35,18 @@ return {1,0}
 LUA;
 
 function insist(bool $ok, string $reason): void { if (!$ok) throw new RuntimeException($reason); }
+// Linux fallback for PHP installations without the optional POSIX extension.
+function effectiveUid(): int {
+    if (function_exists('posix_geteuid')) {
+        $uid=posix_geteuid();
+        insist(is_int($uid) && $uid>=0,'Cannot determine effective UID');
+        return $uid;
+    }
+    $status=@file_get_contents('/proc/self/status');
+    // Uid columns: real, effective, saved set, filesystem.
+    insist(is_string($status) && preg_match('/^Uid:[ \t]+[0-9]+[ \t]+([0-9]+)[ \t]+[0-9]+[ \t]+[0-9]+[ \t]*$/m',$status,$m)===1,'Cannot determine effective UID (POSIX and /proc unavailable)');
+    return (int)$m[1];
+}
 function globLiteral(string $s): string { return strtr($s, ['\\'=>'\\\\','*'=>'\\*','?'=>'\\?','['=>'\\[',']'=>'\\]']); }
 function overlap(string $a, string $b): bool { return $a === '' || $b === '' || str_starts_with($a,$b) || str_starts_with($b,$a); }
 function prefixFor(string $sid, string $key, string $mode): ?string {
@@ -124,7 +136,7 @@ function compatibility(string $root,array $snapshot): bool {
         && ($v['tokens']??null)===$snapshot['tokens'];
 }
 function prepareProfile(string $root): int {
-    insist(function_exists('posix_geteuid') && posix_geteuid()===0,'Profile enrollment requires root');
+    insist(effectiveUid()===0,'Profile enrollment requires root');
     $root=realpath($root); insist(is_string($root),'Invalid Bitrix root');
     $snapshot=sourceSnapshot($root); $file=__DIR__.'/compatibility.json';
     if(compatibility($root,$snapshot)){echo "Compatibility profile retained.\n";return 0;}
@@ -272,7 +284,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.1.0
+bitrix-redis-cleanup 1.1.1
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
@@ -290,7 +302,7 @@ function main(array $args): int {
     if($args===['--self-test']) {selfTest();return 0;}
     $o=options($args); $start=microtime(true); $lock=null; $r=null; $s=null;
     try {
-        if(function_exists('posix_geteuid')) insist(posix_geteuid()!==0,'Run as configured unprivileged user, not root');
+        insist(effectiveUid()!==0,'Run as configured unprivileged user, not root');
         insist(is_writable(__DIR__.'/bitrix_redis_cleanup.log') && is_writable(__DIR__.'/bitrix_redis_cleanup.log.1'),'Log files not writable; run installer');
         $lock=fopen(__DIR__.'/state/cleanup.lock','c'); insist(is_resource($lock) && flock($lock,LOCK_EX|LOCK_NB),'Another run is active or lock unavailable');
         $root=realpath($o['root']); insist(is_string($root),'Invalid Bitrix root');
