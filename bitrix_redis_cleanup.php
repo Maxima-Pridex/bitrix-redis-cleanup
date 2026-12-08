@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -315,7 +315,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.2.3
+bitrix-redis-cleanup 1.2.4
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
