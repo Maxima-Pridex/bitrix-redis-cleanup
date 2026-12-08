@@ -14,7 +14,7 @@ Linux, PHP CLI 8.0+, phpredis с поддержкой используемых �
 
 ## Установка и обновление
 
-Скачайте [архив ветки main](https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.zip), распакуйте в доверенный каталог и выполните от root:
+Скачайте [архив ветки main](https://github.com/Maxima-Pridex/bitrix-redis-cleanup/archive/refs/heads/main.zip), распакуйте в доверенный каталог и выполните от root:
 
 ```bash
 bash install.sh
@@ -94,3 +94,5 @@ runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=parents --apply --maint
 ## Лицензия
 
 MIT. Независимая утилита, не официальный модуль Битрикса.
+
+«Максима Прайдекс» - бренд ООО «МТГ. Бизнес-решения».

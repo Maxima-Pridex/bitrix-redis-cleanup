@@ -45,7 +45,7 @@ verify_path "$InstallDir"
 if [[ "$Remote" == yes ]]; then
     command -v curl >/dev/null && command -v tar >/dev/null || error 'curl and tar required'
     TempDir=$(mktemp -d); chmod 700 -- "$TempDir"; archive=$TempDir/source.tar.gz; SourceDir=$TempDir/source; mkdir "$SourceDir"
-    URL=https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.tar.gz
+    URL=https://github.com/Maxima-Pridex/bitrix-redis-cleanup/archive/refs/heads/main.tar.gz
     echo
     echo "Downloading $URL"
     curl --fail --location --show-error --silent --retry 2 -o "$archive" "$URL"

@@ -14,7 +14,7 @@ To permit deletion, the installer creates a local `compatibility.json` only from
 
 ## Install and update
 
-Download the [main branch archive](https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.zip), extract it to a trusted directory and run as root:
+Download the [main branch archive](https://github.com/Maxima-Pridex/bitrix-redis-cleanup/archive/refs/heads/main.zip), extract it to a trusted directory and run as root:
 
 ```bash
 bash install.sh
@@ -94,3 +94,5 @@ On first installation, the installer offers daily cleanup and a start time (02:1
 ## License
 
 MIT. Independent utility; not an official Bitrix module.
+
+Maxima Pridex is a brand of MTG. Business Solutions.
