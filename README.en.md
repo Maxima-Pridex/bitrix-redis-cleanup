@@ -24,6 +24,8 @@ Choose the installation directory (Enter = beside the installer), Bitrix documen
 
 To update from GitHub, run `bash install.sh` from the installed directory. Files are compared by SHA-256 and changes require confirmation. No GitHub Release is required. `config.json`, compatibility profile, logs and traversal state are preserved. For a local update, extract the archive separately and specify the previous installation directory.
 
+When upgrading 1.1.x to 1.2.0, run the new installer from a downloaded archive once (or repeat `bash install.sh` after a normal update) to use the new cron configuration. The existing time is retained; automatic legacy cleanup requires explicit confirmation.
+
 When migrating from 1.0.0, use the **new** installer from a downloaded archive for the first update, specifying the existing installation directory. The old installer cannot create the compatibility profile. The 1.0.0 cursor is migrated only if the original profile, settings and Redis process identity match; otherwise traversal restarts.
 
 ## Usage
@@ -61,13 +63,21 @@ SCAN/SSCAN, small atomic batches, pauses and a single-run lock limit impact. Lim
 
 - `--mode=children` - v1.1 child indexes (default).
 - `--mode=parents` - references to missing child indexes.
-- `--mode=legacy` - known old v1 index sets.
+- `--mode=legacy` - known old v1 index sets (UNLINK).
+- `--mode=auto` - legacy followed by children within shared limits; never cleans parents.
 
-Parents/legacy can be diagnosed online. Deletion requires offline maintenance with all cache writers stopped (web, agents, cron, CLI and other clients), a current backup and `--maintenance`. For legacy mode, also confirm no old-format clients remain. This option does not stop services itself.
+Legacy cleanup can run online after confirming the core uses v1.1 and no other v1 cache clients remain. Only persistent IL: sets of the known format and exact SID are eligible. UNLINK frees memory asynchronously; the lazy-free queue may temporarily grow. Core compatibility checks are mandatory.
+
+Parent deletion still requires offline maintenance with all cache writers stopped (web, agents, cron, CLI and other clients), a current backup and `--maintenance`. This option does not stop services itself. Resume with fresh PHP processes after cleanup.
 
 ```bash
+# Legacy diagnostics
+runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=legacy --limit=1000 --seconds=60
+
+# After confirming no v1 clients remain
+runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=legacy --apply --resume
+
 # Only after fulfilling maintenance conditions:
-runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=legacy --apply --maintenance --resume
 runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=parents --apply --maintenance --resume
 ```
 
@@ -77,7 +87,7 @@ Clean parents after children. Other formats, version keys, BL, internal queues a
 
 The installer offers a daily cleanup time (02:15 by default, server timezone). Choose a time outside backups. Existing schedules are preserved unless a change is confirmed. Disable with `bash install.sh --disable-cron`.
 
-`/etc/cron.d/bitrix-redis-cleanup` runs child cleanup only. Internal limits are 30 minutes or 500,000 indexes; normal termination logs the reason and cursor. GNU timeout is an emergency guard at 32 minutes, followed by up to 15 seconds before forced termination. Its signal is reported to cron STDERR; a final PHP log entry is not guaranteed after forced termination.
+`/etc/cron.d/bitrix-redis-cleanup` runs child cleanup, or combined cleanup (`--mode=auto`) after explicit confirmation that no v1 clients remain. Shared internal limits are 30 minutes or 500,000 indexes. The combined job gives legacy up to five minutes and 50,000 indexes (at most one sixth of the time and one tenth of the index budget), then children receives the remaining budget. Limits are checked at SCAN page boundaries and may be slightly exceeded. Mode-specific cursors survive updates. Background persistence or errors prevent the next phase. After a full legacy traversal, the next pass starts at zero, even when no old keys were found. Normal termination of each phase logs the reason and cursor; `AUTO END` records the combined result. GNU timeout is an emergency guard at 32 minutes, followed by up to 15 seconds before forced termination. Its signal is reported to cron STDERR; a final PHP log entry is not guaranteed after forced termination.
 
 `bitrix_redis_cleanup.log` is stored beside the utility, with rotation at 5 MiB to `.log.1`. It records the mode, counters, progress every five minutes, duration, Redis memory and termination reason. `stop=time limit` and `stop=index limit` are normal; `stop=persistence busy` means deferred work; `ERROR` indicates a failure. Errors also go to STDERR. Check the log after Bitrix updates.
 

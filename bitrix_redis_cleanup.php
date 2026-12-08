@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -82,12 +82,17 @@ function options(array $args): array {
     foreach(['limit'=>[1,10000000],'seconds'=>[1,21600],'pause-us'=>[100,1000000],'page-pause-us'=>[1000,1000000]] as $k=>[$min,$max]) {
         insist(ctype_digit((string)$o[$k]) && strlen((string)$o[$k])<=8 && (int)$o[$k]>=$min && (int)$o[$k]<=$max,'Invalid --'.$k); $o[$k]=(int)$o[$k];
     }
-    insist(in_array($o['mode'],['children','parents','legacy'],true),'Invalid --mode');
-    insist(!$o['apply'] || $o['mode']==='children' || $o['maintenance'],'Parents/legacy apply requires --maintenance (all cache writers stopped by operator)');
+    insist(in_array($o['mode'],['children','parents','legacy','auto'],true),'Invalid --mode');
+    insist(!$o['apply'] || $o['mode']!=='parents' || $o['maintenance'],'Parents apply requires --maintenance (all cache writers stopped by operator)');
+    insist($o['mode']!=='auto' || ($o['cursor']===null && $o['limit']>=2 && $o['seconds']>=2),'Auto requires separate checkpoints (no --cursor), limit and seconds >= 2');
     insist(!$o['reset'] || $o['resume'],'--reset requires --resume');
     insist($o['cursor']===null || (!$o['resume'] && preg_match('~\A[0-9]{1,20}\z~D',$o['cursor'])===1),'Invalid cursor or --resume conflict');
     insist(!$o['check'] || (!$o['apply'] && !$o['resume'] && $o['cursor']===null),'--check is read-only and cannot resume');
     return $o;
+}
+// Combined mode shares the existing total budget and lock. Reserve most of it for children.
+function legacyBudget(int $limit,int $seconds): array {
+    return ['limit'=>min(50000,max(1,intdiv($limit,10))), 'seconds'=>min(300,max(1,intdiv($seconds,6)))];
 }
 function tokenFingerprint(string $source): string {
     $tokens=token_get_all($source); $normalized=[];
@@ -259,14 +264,17 @@ function selfTest(): void {
     insist(prefixFor($sid,$p.'|IL:','parents')===$p,'parent');
     insist(prefixFor($sid,$v1.'|IL:','legacy')===$v1 && prefixFor($sid,$v1.'|IL:|c0ea','legacy')===$v1,'legacy');
     foreach([$p.'|IL:', $p.'|BL:|c0ea', $v1.'|IL:|c0ea','PHPSESSID:abc',$p.'|IL:|c0ea|x'] as $bad) insist(prefixFor($sid,$bad,'children')===null,'child exclusion');
-    foreach([$p.'|IL:',$v1.'|BL:',$v1.'|needClean',$v1.'|/ab/'.str_repeat('b',32).'.php'] as $bad) insist(prefixFor($sid,$bad,'legacy')===null,'legacy exclusion');
+    foreach([$p.'|IL:',$p.'|IL:|c0ea',$v1.'|BL:',$v1.'|BL:|c0ea',$v1.'|needClean',$v1.'|/ab/'.str_repeat('b',32).'.php',$v1.'|IL:|c0ea|x','other'.$v1.'|IL:','PHPSESSID:abc'] as $bad) insist(prefixFor($sid,$bad,'legacy')===null,'legacy exclusion');
     $ref=$p.'|/ab/'.str_repeat('b',32).'.php'; insist(targetFor($p,$ref,'children')===$ref,'reference');
     foreach(['PHPSESSID:abc',$ref.'|old',$v1.'|/ab/'.str_repeat('b',32).'.php',null] as $bad) insist(targetFor($p,$bad,'children')===null,'reference exclusion');
     insist(targetFor($p,'c0ea','parents')===$p.'|IL:|c0ea' && targetFor($p,'bad','parents')===null,'parent reference');
     insist(!overlap('PHPSESSID:',$sid.'|v1.1|') && overlap($sid,$sid.'|v1.1|'),'session separation');
     insist(globLiteral('a[*]?\\')==='a\\[\\*\\]\\?\\\\','glob escape');
     insist(options([])['apply']===false,'dry-run default');
-    foreach([['--mode=parents','--apply'],['--mode=legacy','--apply'],['--resume','--cursor=0'],['--limit=0'],['--apply','--check']] as $bad) { $rejected=false; try{options($bad);}catch(RuntimeException){$rejected=true;} insist($rejected,'unsafe args accepted'); }
+    insist(options(['--mode=legacy','--apply'])['apply']===true,'online legacy apply');
+    insist(options(['--mode=auto','--apply','--resume'])['mode']==='auto','combined mode');
+    insist(legacyBudget(500000,1800)===['limit'=>50000,'seconds'=>300] && legacyBudget(2,2)===['limit'=>1,'seconds'=>1],'legacy budgets');
+    foreach([['--mode=parents','--apply'],['--mode=auto','--cursor=0'],['--mode=auto','--limit=1'],['--mode=auto','--seconds=1'],['--resume','--cursor=0'],['--limit=0'],['--apply','--check']] as $bad) { $rejected=false; try{options($bad);}catch(RuntimeException){$rejected=true;} insist($rejected,'unsafe args accepted'); }
     $tmp=tempnam(sys_get_temp_dir(),'brc-'); insist(is_string($tmp),'test temp file'); unlink($tmp);
     try{stateWrite($tmp,'a','42'); insist(stateRead($tmp,'a',false)==='42' && stateRead($tmp,'b',false)==='0' && stateRead($tmp,'a',true)==='0','checkpoint');}finally{if(is_file($tmp)) unlink($tmp);}
     insist(fmtCount(180740)==='180 740' && fmtCount(0)==='0','count format');
@@ -284,14 +292,16 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.1.1
-php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy]
+bitrix-redis-cleanup 1.2.0
+php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
   --check       Validate source/config/connection/decoder only (exit 2 if not approved)
   --self-test   Local unit checks, no Redis
   --help        This help
-Default: dry-run, child indexes only. Parents/legacy apply requires offline maintenance.
+Default: dry-run, child indexes only. Parents apply requires offline maintenance.
+Legacy apply: only known v1 indexes; verify no old-format cache clients remain.
+Auto: legacy then children, sharing the overall budget; no parent cleanup.
 Resume checkpoints are separate by mode and dry-run/apply. Limits checked at page boundaries.
 HELP;
     echo PHP_EOL;
@@ -312,76 +322,99 @@ function main(array $args): int {
         $p=configCheck($root); $r=connectProfile($p); $d=decoder($p);
         $run=infoSection($r,'server')['run_id']??null; insist(is_string($run) && $run!=='','Redis run_id unavailable');
         if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
-        $mode=$o['mode']; $apply=$o['apply']; $sid=$p['sid'];
-        $id=hash('sha256',json_encode(['scan-schema-1',$snapshot['tokens'],$root,$p,$run,$mode,$apply],JSON_THROW_ON_ERROR));
-        $file=__DIR__.'/state/'.$mode.'-'.($apply?'apply':'dry').'.json';
-        $cursor=$o['resume']?stateRead($file,$id,$o['reset'],$approved?previousIdentity($root,$p,$run,$mode,$apply,$snapshot):null):($o['cursor']??'0'); $initial=$cursor;
-        $s=['indexes'=>0,'members'=>0,'absent'=>0,'live'=>0,'removed'=>0,'invalid'=>0,'large_skipped'=>0,'other_skipped'=>0,'pages'=>0,'legacy_candidates'=>0,'legacy_unlinked'=>0];
-        $before=infoSection($r,'memory')['used_memory']??null;
-        logLine('START version='.VERSION.' mode='.$mode.' '.($apply?'APPLY':'DRY-RUN').' cursor='.$cursor.' run_id='.$run.' used_memory_before='.$before.' ('.fmtBytes($before).')');
-        $stop='completed'; $lastCheckpoint=microtime(true); $lastProgress=$lastCheckpoint;
-        do {
-            // Fail closed on a changed source/config. No automatic approval of new hashes.
-            if($s['pages']%10===0) {
-                insist(sourceUnchanged($root,$snapshot) && (!$apply || compatibility($root,$snapshot)),'Source changed during run'); insist(configCheck($root)===$p,'Settings changed during run');
-                insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during run');
-                $persist=infoSection($r,'persistence');
-                if(!empty($persist['rdb_bgsave_in_progress']) || !empty($persist['aof_rewrite_in_progress']) || !empty($persist['loading'])) {$stop='persistence busy';break;}
+        $auto=$o['mode']==='auto';
+        $modes=$auto?['legacy','children']:[$o['mode']];
+        $deadline=$start+$o['seconds']; $totalIndexes=0; $finished=[]; $overallStop='completed';
+        $legacy=legacyBudget($o['limit'],$o['seconds']);
+        if($auto) logLine('AUTO START version='.VERSION.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; legacy_limit='.fmtCount($legacy['limit']).' ; legacy_seconds='.$legacy['seconds']);
+        foreach($modes as $mode) {
+            $s=null;
+            $phaseStart=$auto?microtime(true):$start;
+            $phaseLimit=$o['limit']-$totalIndexes;
+            if($phaseLimit<=0){$overallStop='index limit';break;}
+            if($phaseStart>=$deadline){$overallStop='time limit';break;}
+            $phaseDeadline=$deadline;
+            if($auto && $mode==='legacy') {
+                $phaseLimit=min($phaseLimit,$legacy['limit']);
+                $phaseDeadline=min($deadline,$phaseStart+$legacy['seconds']);
             }
-            $page=$r->rawCommand('SCAN',$cursor,'MATCH',matchFor($sid,$mode),'COUNT','100');
-            insist(is_array($page) && count($page)===2 && is_array($page[1]),'SCAN failed');
-            foreach($page[1] as $key) {
-                $prefix=prefixFor($sid,$key,$mode);
-                if($prefix===null){++$s['other_skipped'];continue;}
-                ++$s['indexes'];
-                if($mode==='legacy') {
-                    $ret=$r->rawCommand('EVAL',LEGACY_LUA,1,$key,$apply?'1':'0');
-                    insist(is_array($ret)&&count($ret)===2,'Legacy check failed');
-                    $s['legacy_candidates']+=(int)$ret[0];$s['legacy_unlinked']+=(int)$ret[1];if(!$ret[0])++$s['other_skipped'];
-                    usleep($o['pause-us']);continue;
+            $apply=$o['apply']; $sid=$p['sid'];
+            $id=hash('sha256',json_encode(['scan-schema-1',$snapshot['tokens'],$root,$p,$run,$mode,$apply],JSON_THROW_ON_ERROR));
+            $file=__DIR__.'/state/'.$mode.'-'.($apply?'apply':'dry').'.json';
+            $cursor=$o['resume']?stateRead($file,$id,$o['reset'],$approved?previousIdentity($root,$p,$run,$mode,$apply,$snapshot):null):($o['cursor']??'0'); $initial=$cursor;
+            $s=['indexes'=>0,'members'=>0,'absent'=>0,'live'=>0,'removed'=>0,'invalid'=>0,'large_skipped'=>0,'other_skipped'=>0,'pages'=>0,'legacy_candidates'=>0,'legacy_unlinked'=>0];
+            $before=infoSection($r,'memory')['used_memory']??null;
+            logLine('START version='.VERSION.' mode='.$mode.' '.($apply?'APPLY':'DRY-RUN').' cursor='.$cursor.' run_id='.$run.' used_memory_before='.$before.' ('.fmtBytes($before).')');
+            $stop='completed'; $lastCheckpoint=microtime(true); $lastProgress=$lastCheckpoint;
+            do {
+                if(microtime(true)>=$phaseDeadline){$stop='time limit';break;}
+                // Fail closed on a changed source/config. No automatic approval of new hashes.
+                if($s['pages']%10===0) {
+                    insist(sourceUnchanged($root,$snapshot) && (!$apply || compatibility($root,$snapshot)),'Source changed during run'); insist(configCheck($root)===$p,'Settings changed during run');
+                    insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during run');
+                    $persist=infoSection($r,'persistence');
+                    if(!empty($persist['rdb_bgsave_in_progress']) || !empty($persist['aof_rewrite_in_progress']) || !empty($persist['loading'])) {$stop='persistence busy';break;}
                 }
-                if($r->type($key)!==Redis::REDIS_SET || $r->pttl($key)!==-1){++$s['other_skipped'];continue;}
-                $card=$r->rawCommand('SCARD',$key);insist(is_int($card),'SCARD failed');
-                if($card>1000){++$s['large_skipped'];continue;}
-                // Collect a bounded snapshot before mutating; do not mutate during SSCAN.
-                $inner='0';$rounds=0;$all=[];$skip=false;
-                do {
-                    $m=$r->rawCommand('SSCAN',$key,$inner,'COUNT','64');
-                    insist(is_array($m)&&count($m)===2&&is_array($m[1]),'SSCAN failed');$inner=(string)$m[0];
-                    foreach($m[1] as $raw){$all[$raw]=$raw;if(count($all)>1000){$skip=true;break;}}
-                    if($skip || (++$rounds>=32 && $inner!=='0')){$skip=true;break;}
-                }while($inner!=='0');
-                if($skip){++$s['large_skipped'];continue;}
-                $pairs=[];
-                foreach($all as $raw){
-                    ++$s['members'];try{$decoded=@$d->_unpack($raw);}catch(Throwable){$decoded=null;}
-                    $target=targetFor($prefix,$decoded,$mode);
-                    if($target===null){++$s['invalid'];if($apply)throw new RuntimeException('Unexpected member encoding/format; stopped before modifying this index');continue;}
-                    $pairs[]=[$raw,$target];
-                }
-                foreach(array_chunk($pairs,32) as $chunk){
-                    $argv=[$apply?'1':'0'];foreach($chunk as [$raw,$target]){$argv[]=$raw;$argv[]=$target;}
-                    $ret=$r->rawCommand('EVAL',CHECK_LUA,1,$key,...$argv);insist(is_array($ret)&&count($ret)===4,'Lua check failed');
-                    $s['absent']+=(int)$ret[0];$s['live']+=(int)$ret[1];$s['removed']+=(int)$ret[2];$s['other_skipped']+=(int)$ret[3];
+                $page=$r->rawCommand('SCAN',$cursor,'MATCH',matchFor($sid,$mode),'COUNT','100');
+                insist(is_array($page) && count($page)===2 && is_array($page[1]),'SCAN failed');
+                foreach($page[1] as $key) {
+                    $prefix=prefixFor($sid,$key,$mode);
+                    if($prefix===null){++$s['other_skipped'];continue;}
+                    ++$s['indexes'];
+                    if($mode==='legacy') {
+                        $ret=$r->rawCommand('EVAL',LEGACY_LUA,1,$key,$apply?'1':'0');
+                        insist(is_array($ret)&&count($ret)===2,'Legacy check failed');
+                        $s['legacy_candidates']+=(int)$ret[0];$s['legacy_unlinked']+=(int)$ret[1];if(!$ret[0])++$s['other_skipped'];
+                        usleep($o['pause-us']);continue;
+                    }
+                    if($r->type($key)!==Redis::REDIS_SET || $r->pttl($key)!==-1){++$s['other_skipped'];continue;}
+                    $card=$r->rawCommand('SCARD',$key);insist(is_int($card),'SCARD failed');
+                    if($card>1000){++$s['large_skipped'];continue;}
+                    // Collect a bounded snapshot before mutating; do not mutate during SSCAN.
+                    $inner='0';$rounds=0;$all=[];$skip=false;
+                    do {
+                        $m=$r->rawCommand('SSCAN',$key,$inner,'COUNT','64');
+                        insist(is_array($m)&&count($m)===2&&is_array($m[1]),'SSCAN failed');$inner=(string)$m[0];
+                        foreach($m[1] as $raw){$all[$raw]=$raw;if(count($all)>1000){$skip=true;break;}}
+                        if($skip || (++$rounds>=32 && $inner!=='0')){$skip=true;break;}
+                    }while($inner!=='0');
+                    if($skip){++$s['large_skipped'];continue;}
+                    $pairs=[];
+                    foreach($all as $raw){
+                        ++$s['members'];try{$decoded=@$d->_unpack($raw);}catch(Throwable){$decoded=null;}
+                        $target=targetFor($prefix,$decoded,$mode);
+                        if($target===null){++$s['invalid'];if($apply)throw new RuntimeException('Unexpected member encoding/format; stopped before modifying this index');continue;}
+                        $pairs[]=[$raw,$target];
+                    }
+                    foreach(array_chunk($pairs,32) as $chunk){
+                        $argv=[$apply?'1':'0'];foreach($chunk as [$raw,$target]){$argv[]=$raw;$argv[]=$target;}
+                        $ret=$r->rawCommand('EVAL',CHECK_LUA,1,$key,...$argv);insist(is_array($ret)&&count($ret)===4,'Lua check failed');
+                        $s['absent']+=(int)$ret[0];$s['live']+=(int)$ret[1];$s['removed']+=(int)$ret[2];$s['other_skipped']+=(int)$ret[3];
+                        usleep($o['pause-us']);
+                    }
                     usleep($o['pause-us']);
                 }
-                usleep($o['pause-us']);
-            }
-            $cursor=(string)$page[0];++$s['pages'];
-            if($o['resume'] && (microtime(true)-$lastCheckpoint>=5 || $cursor==='0')){stateWrite($file,$id,$cursor);$lastCheckpoint=microtime(true);}
-            if(microtime(true)-$lastProgress>=300){logLine('PROGRESS '.fmtStats($s).' ; duration='.fmtDuration(microtime(true)-$start).' ; cursor='.$cursor);$lastProgress=microtime(true);}
-            if($cursor==='0')break;
-            if($s['indexes']>=$o['limit']){$stop='index limit';break;}
-            if(microtime(true)-$start>=$o['seconds']){$stop='time limit';break;}
-            usleep($o['page-pause-us']);
-        }while(true);
-        if($o['resume'])stateWrite($file,$id,$cursor);
-        $after=infoSection($r,'memory')['used_memory']??null;
-        $elapsed=microtime(true)-$start;
-        $delta=is_numeric($before)&&is_numeric($after)?$after-$before:null;
-        logLine('SUMMARY '.fmtStats($s));
-        logLine(json_encode($s,JSON_THROW_ON_ERROR));
-        logLine('END stop='.$stop.' elapsed_sec='.number_format($elapsed,2,'.','').' next_cursor='.$cursor.' initial_cursor='.$initial.' run_id='.$run.' used_memory_after='.$after.' memory_delta_bytes='.($delta??'unknown').' | duration='.fmtDuration($elapsed).' ; memory='.fmtBytes($before).' -> '.fmtBytes($after).' ; delta='.fmtBytes($delta,true));
+                $cursor=(string)$page[0];++$s['pages'];
+                if($o['resume'] && (microtime(true)-$lastCheckpoint>=5 || $cursor==='0')){stateWrite($file,$id,$cursor);$lastCheckpoint=microtime(true);}
+                if(microtime(true)-$lastProgress>=300){logLine('PROGRESS '.fmtStats($s).' ; duration='.fmtDuration(microtime(true)-$phaseStart).' ; cursor='.$cursor);$lastProgress=microtime(true);}
+                if($cursor==='0')break;
+                if($s['indexes']>=$phaseLimit){$stop='index limit';break;}
+                if(microtime(true)>=$phaseDeadline){$stop='time limit';break;}
+                usleep($o['page-pause-us']);
+            }while(true);
+            if($o['resume'])stateWrite($file,$id,$cursor);
+            $after=infoSection($r,'memory')['used_memory']??null;
+            $elapsed=microtime(true)-$phaseStart;
+            $delta=is_numeric($before)&&is_numeric($after)?$after-$before:null;
+            logLine('SUMMARY '.fmtStats($s));
+            logLine(json_encode($s,JSON_THROW_ON_ERROR));
+            logLine('END stop='.$stop.' elapsed_sec='.number_format($elapsed,2,'.','').' next_cursor='.$cursor.' initial_cursor='.$initial.' run_id='.$run.' used_memory_after='.$after.' memory_delta_bytes='.($delta??'unknown').' | duration='.fmtDuration($elapsed).' ; memory='.fmtBytes($before).' -> '.fmtBytes($after).' ; delta='.fmtBytes($delta,true));
+            $totalIndexes+=$s['indexes']; $finished[]=$mode.':'.$stop;
+            $overallStop=$stop;
+            // Persistence busy stops the entire job rather than immediately attempting another scan.
+            if($stop==='persistence busy')break;
+        }
+        if($auto) logLine('AUTO END stop='.$overallStop.' ; indexes='.fmtCount($totalIndexes).' ; duration='.fmtDuration(microtime(true)-$start).' ; phases='.implode(', ',$finished));
         return 0;
     } catch(Throwable $e) { if(is_array($s)){logLine('PARTIAL SUMMARY '.fmtStats($s));logLine('PARTIAL '.json_encode($s));}logLine('ERROR: '.$e->getMessage(),true);return 1; }
     finally{if(is_resource($lock))fclose($lock);}

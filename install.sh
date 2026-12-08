@@ -143,6 +143,7 @@ fi
 echo 'Compatibility check passed. Run diagnostics before enabling recurring deletion.'
 DefaultTime=02:15
 Existing=no
+CronMode=children
 if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     [[ -f "$CronFile" && ! -L "$CronFile" ]] || error 'Unsafe cron file'
     grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
@@ -150,9 +151,14 @@ if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' "$CronFile")
     [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
     DefaultTime=$OldSchedule; Existing=yes
+    # Keep an already approved combined job; require explicit opt-in on migration.
+    OldMode=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {for(i=7;i<=NF;i++) if($i ~ /^--mode=/) print substr($i,8)}' "$CronFile")
+    [[ "$OldMode" == children || "$OldMode" == auto ]] || error 'Unrecognized existing cron mode; review manually'
+    CronMode=$OldMode
 fi
 write_cron(){
-    local schedule=$1 hour minute
+    local schedule=$1 mode=$2 hour minute
+    [[ "$mode" == children || "$mode" == auto ]] || error 'Invalid cron mode'
     [[ "$schedule" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || error 'Use HH:MM (24-hour clock)'
     hour=$((10#${BASH_REMATCH[1]})); minute=$((10#${BASH_REMATCH[2]}))
     (( minute <= 59 && hour <= 23 )) || error 'Invalid cron time'
@@ -163,11 +169,19 @@ write_cron(){
         echo "# install_dir=$InstallDir"
         echo 'SHELL=/bin/bash'
         echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
+        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=%s --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot" "$mode"
     } > "$CronTmp"
     chown root:root "$CronTmp"; chmod 0644 "$CronTmp"; mv -fT "$CronTmp" "$CronFile"; CronTmp=''
-    echo "Cron configured: $CronFile (daily $schedule, server timezone)"
+    echo "Cron configured: $CronFile (daily $schedule, server timezone, mode=$mode)"
     if command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then echo 'WARNING: cron service not active.'; fi
+}
+choose_mode(){
+    if [[ "$CronMode" == auto ]]; then
+        echo 'Existing combined cleanup retained (legacy + children).'
+        if ask 'Disable online legacy cleanup and keep children only?'; then CronMode=children; fi
+    elif ask 'Also remove obsolete v1 indexes online (UNLINK), confirming no old-format cache clients remain?'; then
+        CronMode=auto
+    fi
 }
 if [[ "$Existing" == yes ]]; then
     schedule=$DefaultTime
@@ -175,9 +189,11 @@ if [[ "$Existing" == yes ]]; then
         read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
     fi
     # The approved update refreshes the command while retaining the schedule.
-    write_cron "$schedule"
-elif ask 'Enable automatic daily CHILD index cleanup (writes to Redis)?'; then
+    choose_mode
+    write_cron "$schedule" "$CronMode"
+elif ask 'Enable automatic daily index cleanup (writes to Redis)?'; then
     read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
-    write_cron "$schedule"
+    choose_mode
+    write_cron "$schedule" "$CronMode"
 else echo 'Cron unchanged.'; fi
 printf 'Installation complete. Diagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"
