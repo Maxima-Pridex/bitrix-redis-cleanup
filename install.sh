@@ -16,21 +16,11 @@ for tool in php sha256sum stat install runuser realpath mktemp flock timeout; do
 PHPBin=$(realpath "$(command -v php)")
 TimeoutBin=$(realpath "$(command -v timeout)")
 [[ "$TimeoutBin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || error 'Unsupported timeout path'
-SourceDir=${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-$ScriptDir}
-Remote=no; Disable=no; ConfigureCron=no; Installed=no
-if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" && -f "$ScriptDir/bitrix_redis_cleanup.log" ]]; then Installed=yes; fi
-case "${1:-}" in
-    '') if [[ "$Installed" == yes && -z "${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-}" ]]; then Remote=yes; fi;;
-    --github) Remote=yes;; # compatibility with the first installer
-    --disable-cron) Disable=yes;;
-    --configure-cron) ConfigureCron=yes;;
-    *) error 'Usage: install.sh [--configure-cron | --disable-cron]';;
-esac
-[[ $# -le 1 ]] || error 'Too many arguments'
-if [[ -n "${BITRIX_REDIS_CLEANUP_INSTALL_DIR:-}" ]]; then
-    InstallDir=$BITRIX_REDIS_CLEANUP_INSTALL_DIR
-elif [[ "$Installed" == yes ]]; then
-    InstallDir=$ScriptDir
+SourceDir=$ScriptDir
+Remote=no
+[[ $# -eq 0 ]] || error 'Usage: bash install.sh'
+if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" && -f "$ScriptDir/bitrix_redis_cleanup.log" ]]; then
+    Remote=yes; InstallDir=$ScriptDir
 else
     read -r -p "Installation directory (Enter = $ScriptDir): " InstallDir
     InstallDir=${InstallDir:-$ScriptDir}
@@ -43,12 +33,6 @@ InstallDir=${InstallDir%/}
 secure_dir(){ local d=$1 mode; [[ -d "$d" && ! -L "$d" && $(stat -c %u -- "$d") == 0 ]] || error "Unsafe directory (must be root-owned, no symlink): $d"; mode=$(stat -c %a -- "$d"); (( (8#$mode & 0022) == 0 )) || error "Directory is group/world writable: $d. Review its permissions or choose another path."; }
 verify_path(){ local d=/ part; local -a parts; IFS=/ read -ra parts <<< "${1#/}"; secure_dir /; for part in "${parts[@]}"; do d=${d%/}/$part; if [[ -e "$d" || -L "$d" ]]; then secure_dir "$d"; fi; done; }
 verify_path "$InstallDir"
-if [[ "$Disable" == yes ]]; then
-    [[ -f "$CronFile" && ! -L "$CronFile" ]] || { echo 'No managed cron file.'; exit 0; }
-    grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Cron file belongs to another installation'
-    if ask 'Remove the managed cron job?'; then rm -- "$CronFile"; echo 'Cron removed. Files/logs/state retained.'; fi
-    exit 0
-fi
 Config=$InstallDir/config.json
 ExistingInstall=no
 if [[ -f "$Config" || ( -d "$InstallDir/state" && -f "$InstallDir/bitrix_redis_cleanup.php" && -f "$InstallDir/bitrix_redis_cleanup.log" ) ]]; then ExistingInstall=yes; fi
@@ -106,8 +90,44 @@ for name in "${Files[@]}"; do
     elif [[ $(hash_file "$target") != $(hash_file "$SourceDir/$name") ]]; then printf '  CHANGED    %s\n' "$name"; Chosen+=("$name")
     else printf '  UNCHANGED  %s\n' "$name"; fi
 done
+# Plan any cron change before the common installation confirmation.
+CronPlan=none; CronEntry=''; CronHash=''; NewCronEntry=''
+if [[ -e "$CronFile" || -L "$CronFile" ]]; then
+    [[ -f "$CronFile" && ! -L "$CronFile" && $(stat -c %u -- "$CronFile") == 0 && $(stat -c %h -- "$CronFile") == 1 ]] || error 'Unsafe cron file'
+    CronPerm=$(stat -c %a -- "$CronFile"); (( (8#$CronPerm & 0022) == 0 )) || error 'Unsafe cron permissions'
+    grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
+    CronHash=$(hash_file "$CronFile")
+    CronEntry=$(awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
+        /^[[:space:]]*#/ {next}
+        {for(i=7;i<=NF;i++) if($i==script){print;break}}
+    ' "$CronFile")
+    CronPlan=retain
+    # Only migrate the exact standard children command; never rewrite a custom job.
+    if [[ -n "$CronEntry" && "$CronEntry" != *$'\n'* ]]; then
+        read -r cm ch cdow cmon cw command <<< "$CronEntry"
+        StandardCommand="$RunUser $TimeoutBin --verbose --kill-after=15s 1920s $PHPBin $InstallDir/bitrix_redis_cleanup.php --root=$BitrixRoot --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null"
+        if [[ "$cm" =~ ^[0-9]{1,2}$ && "$ch" =~ ^[0-9]{1,2}$ && "$cdow $cmon $cw" == '* * *' && "$command" == "$StandardCommand" ]]; then
+            if (( 10#$cm <= 59 && 10#$ch <= 23 )); then
+                CronPlan=migrate
+                NewCronEntry=${CronEntry/--mode=children/--mode=auto}
+            fi
+        fi
+    fi
+elif [[ "$ExistingInstall" == no ]]; then
+    CronPlan=new
+fi
+printf '\n'
+case "$CronPlan" in
+    migrate)
+        echo 'Cron: existing schedule retained; standard children job will be upgraded to auto (legacy + children) after compatibility validation.'
+        echo 'Approve only if no old-format cache clients share this Redis database and SID.'
+        ;;
+    retain) echo 'Cron: existing configuration will be retained without changes.';;
+    new) echo 'Cron: new installation; automatic cleanup will be offered after compatibility validation.';;
+    none) echo 'Cron: no managed job found; automatic cleanup will remain disabled.';;
+esac
 printf '\nRuntime: config.json, compatibility.json, state/, logs (existing contents preserved).\n\n'
-ask 'Apply installation/update and runtime permissions?' || { echo 'Cancelled.'; exit 0; }
+ask 'Apply the planned installation/update?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
 runuser -u "$RunUser" -- test -x "$InstallDir" || error "User $RunUser cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
 # Stage all changes and verify content before replacing program files.
@@ -149,82 +169,54 @@ fi
 echo 'Compatibility check passed.'
 printf '\n===== AUTOMATIC CLEANUP (CRON) =====\n'
 DefaultTime=02:15
-Existing=no
-CronMode=children
-if [[ -e "$CronFile" || -L "$CronFile" ]]; then
-    [[ -f "$CronFile" && ! -L "$CronFile" ]] || error 'Unsafe cron file'
-    grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
-    # Match the installed script as a complete field, not a comment or a substring.
-    CronEntry=$(awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
-        /^[[:space:]]*#/ {next}
-        {for(i=7;i<=NF;i++) if($i==script){print;break}}
-    ' "$CronFile")
-    [[ -n "$CronEntry" && "$CronEntry" != *$'\n'* ]] || error 'Missing or ambiguous cleanup command in managed cron file; review manually'
-    Existing=yes
-    if [[ "$ConfigureCron" == yes ]]; then
-        # Only explicit reconfiguration needs to parse the generated daily schedule.
-        OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' <<< "$CronEntry")
-        [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
-        DefaultTime=$OldSchedule
-        OldMode=$(awk '{for(i=7;i<=NF;i++) if($i ~ /^--mode=/) print substr($i,8)}' <<< "$CronEntry")
-        [[ "$OldMode" == children || "$OldMode" == auto ]] || error 'Unrecognized existing cron mode; review manually'
-        CronMode=$OldMode
-        # Do not replace files containing other active commands or custom directives.
-        awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
-            /^[[:space:]]*($|#)/ {next}
-            /^SHELL=\/bin\/bash$/ || /^PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin$/ {next}
-            {found=0; for(i=7;i<=NF;i++) if($i==script) found=1; if(!found) exit 1}
-        ' "$CronFile" || error 'Additional cron configuration detected; review manually'
-    fi
-fi
-write_cron(){
-    local schedule=$1 mode=$2 hour minute
-    [[ "$mode" == children || "$mode" == auto ]] || error 'Invalid cron mode'
+write_new_cron(){
+    local schedule=$1 hour minute
     [[ "$schedule" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || error 'Use HH:MM (24-hour clock)'
     hour=$((10#${BASH_REMATCH[1]})); minute=$((10#${BASH_REMATCH[2]}))
     (( minute <= 59 && hour <= 23 )) || error 'Invalid cron time'
-    [[ -d /etc/cron.d && ! -L /etc/cron.d ]] || error '/etc/cron.d missing or unsafe'
+    secure_dir /etc/cron.d
+    [[ ! -e "$CronFile" && ! -L "$CronFile" ]] || error 'Cron appeared during installation; left unchanged'
     CronTmp=$(mktemp /etc/cron.d/.bitrix-redis-cleanup.XXXXXXXX)
     {
         echo '# Managed by bitrix-redis-cleanup/install.sh'
         echo "# install_dir=$InstallDir"
         echo 'SHELL=/bin/bash'
         echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=%s --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot" "$mode"
+        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=auto --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
     } > "$CronTmp"
-    chown root:root "$CronTmp"; chmod 0644 "$CronTmp"; mv -fT "$CronTmp" "$CronFile"; CronTmp=''
-    echo "Cron configured: $CronFile (daily $schedule, server timezone, mode=$mode)"
-    if command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then echo 'WARNING: cron service not active.'; fi
+    chown root:root "$CronTmp"; chmod 0644 "$CronTmp"
+    mv -nT -- "$CronTmp" "$CronFile"
+    [[ ! -e "$CronTmp" ]] || error 'Cron appeared during installation; left unchanged'
+    CronTmp=''
+    echo "Cron configured: $CronFile (daily $schedule, server timezone, mode=auto)"
 }
-# One common approval for new combined jobs or migration from children-only.
-# A compatible local kernel cannot establish whether other applications share its Redis/SID.
-confirm_auto(){
-    echo 'Current cache format: v1.1 (compatible); obsolete v1 indexes can be removed.'
-    echo 'Enable combined cleanup only if no old-format cache clients share this Redis database and SID.'
-    ask 'Enable automatic daily cleanup of stale and obsolete cache indexes?'
-}
-if [[ "$ConfigureCron" == no && "$Existing" == yes ]]; then
-    echo "Existing cron job retained: $CronFile"
-    printf '%s\n' "$CronEntry"
-    echo 'To change the schedule or enable combined cleanup: bash install.sh --configure-cron'
-elif [[ "$ConfigureCron" == no && "$ExistingInstall" == yes ]]; then
-    echo 'No managed cron job found. Automatic cleanup remains disabled.'
-    echo 'To enable it: bash install.sh --configure-cron'
-elif [[ "$Existing" == yes ]]; then
-    echo "Existing daily cleanup: $DefaultTime (mode=$CronMode)."
-    schedule=$DefaultTime
-    read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
-    if [[ "$CronMode" == children ]]; then
-        echo
-        if confirm_auto; then CronMode=auto; fi
-    fi
-    if [[ "$schedule" == "$DefaultTime" && "$CronMode" == "$OldMode" ]]; then
-        echo 'Cron unchanged.'
-    else
-        write_cron "$schedule" "$CronMode"
-    fi
-elif confirm_auto; then
-    read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
-    write_cron "$schedule" auto
-else echo 'Cron unchanged.'; fi
+case "$CronPlan" in
+    migrate)
+        secure_dir /etc/cron.d
+        [[ -f "$CronFile" && ! -L "$CronFile" && $(hash_file "$CronFile") == "$CronHash" ]] || error 'Cron changed during installation; left unchanged'
+        CronTmp=$(mktemp /etc/cron.d/.bitrix-redis-cleanup.XXXXXXXX)
+        awk -v old="$CronEntry" -v new="$NewCronEntry" '{if($0==old){print new; n++}else print} END{if(n!=1)exit 1}' "$CronFile" > "$CronTmp" || error 'Cannot safely migrate cron entry'
+        chown root:root "$CronTmp"; chmod --reference="$CronFile" "$CronTmp"
+        [[ -f "$CronFile" && ! -L "$CronFile" && $(hash_file "$CronFile") == "$CronHash" ]] || error 'Cron changed during installation; left unchanged'
+        mv -fT -- "$CronTmp" "$CronFile"; CronTmp=''
+        echo 'Cron upgraded: children -> auto. Existing schedule and limits retained.'
+        printf '%s\n' "$NewCronEntry"
+        ;;
+    retain)
+        echo "Existing cron retained: $CronFile"
+        [[ -z "$CronEntry" ]] || printf '%s\n' "$CronEntry"
+        ;;
+    new)
+        echo 'Current cache format: v1.1 (compatible). Automatic cleanup includes obsolete v1 indexes.'
+        echo 'Enable only if no old-format cache clients share this Redis database and SID.'
+        if ask 'Enable automatic daily cleanup?'; then
+            read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
+            write_new_cron "$schedule"
+        else echo 'Cron unchanged.'; fi
+        ;;
+    none) echo 'No managed cron job found. Automatic cleanup remains disabled.';;
+esac
+if [[ -f "$CronFile" ]] && command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then
+    echo 'WARNING: cron service not active.'
+fi
 printf '\n===== INSTALLATION COMPLETE =====\nDiagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"
