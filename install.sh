@@ -17,13 +17,14 @@ PHPBin=$(realpath "$(command -v php)")
 TimeoutBin=$(realpath "$(command -v timeout)")
 [[ "$TimeoutBin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || error 'Unsupported timeout path'
 SourceDir=${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-$ScriptDir}
-Remote=no; Disable=no; Installed=no
+Remote=no; Disable=no; ConfigureCron=no; Installed=no
 if [[ -d "$ScriptDir/state" && -f "$ScriptDir/bitrix_redis_cleanup.php" && -f "$ScriptDir/bitrix_redis_cleanup.log" ]]; then Installed=yes; fi
 case "${1:-}" in
     '') if [[ "$Installed" == yes && -z "${BITRIX_REDIS_CLEANUP_SOURCE_DIR:-}" ]]; then Remote=yes; fi;;
     --github) Remote=yes;; # compatibility with the first installer
     --disable-cron) Disable=yes;;
-    *) error 'Usage: install.sh [--disable-cron]';;
+    --configure-cron) ConfigureCron=yes;;
+    *) error 'Usage: install.sh [--configure-cron | --disable-cron]';;
 esac
 [[ $# -le 1 ]] || error 'Too many arguments'
 if [[ -n "${BITRIX_REDIS_CLEANUP_INSTALL_DIR:-}" ]]; then
@@ -49,6 +50,8 @@ if [[ "$Disable" == yes ]]; then
     exit 0
 fi
 Config=$InstallDir/config.json
+ExistingInstall=no
+if [[ -f "$Config" || ( -d "$InstallDir/state" && -f "$InstallDir/bitrix_redis_cleanup.php" && -f "$InstallDir/bitrix_redis_cleanup.log" ) ]]; then ExistingInstall=yes; fi
 if [[ -e "$Config" || -L "$Config" ]]; then
     [[ -f "$Config" && ! -L "$Config" && $(stat -c %u -- "$Config") == 0 && $(stat -c %h -- "$Config") == 1 ]] || error 'Unsafe config.json'
     ConfigMode=$(stat -c %a -- "$Config"); (( (8#$ConfigMode & 0022) == 0 )) || error 'Unsafe config permissions'
@@ -82,17 +85,19 @@ if [[ "$Remote" == yes ]]; then
     command -v curl >/dev/null && command -v tar >/dev/null || error 'curl and tar required'
     TempDir=$(mktemp -d); archive=$TempDir/source.tar.gz; SourceDir=$TempDir/source; mkdir "$SourceDir"
     URL=https://github.com/avmaksimov/bitrix-redis-cleanup/archive/refs/heads/main.tar.gz
+    echo
     echo "Downloading $URL (review remote source before approving root installation)"
     curl --fail --location --show-error --silent --retry 2 -o "$archive" "$URL"
     # Only extract named files, never archive paths, links or arbitrary tree entries.
     for name in "${Files[@]}"; do tar -xOzf "$archive" "bitrix-redis-cleanup-main/$name" > "$SourceDir/$name" || error "Missing remote file $name"; done
 fi
 for name in "${Files[@]}"; do [[ -f "$SourceDir/$name" && ! -L "$SourceDir/$name" ]] || error "Missing/unsafe source: $name"; done
+printf '\n===== SOURCE VALIDATION =====\n'
 bash -n "$SourceDir/install.sh"
 "$PHPBin" -l "$SourceDir/bitrix_redis_cleanup.php"
 hash_file(){ local s; s=$(sha256sum -- "$1"); printf '%s' "${s%% *}"; }
 Chosen=()
-printf 'Destination: %s\nPlanned program changes (SHA-256):\n' "$InstallDir"
+printf '\n===== INSTALLATION / UPDATE =====\nDestination: %s\nPlanned program changes (SHA-256):\n' "$InstallDir"
 for name in "${Files[@]}"; do
     target=$InstallDir/$name
     if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then error "Unsafe target: $target"; fi
@@ -101,7 +106,7 @@ for name in "${Files[@]}"; do
     elif [[ $(hash_file "$target") != $(hash_file "$SourceDir/$name") ]]; then printf '  CHANGED    %s\n' "$name"; Chosen+=("$name")
     else printf '  UNCHANGED  %s\n' "$name"; fi
 done
-printf 'Runtime: config.json, compatibility.json, state/, logs (existing contents preserved).\n' 
+printf '\nRuntime: config.json, compatibility.json, state/, logs (existing contents preserved).\n\n'
 ask 'Apply installation/update and runtime permissions?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
 runuser -u "$RunUser" -- test -x "$InstallDir" || error "User $RunUser cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
@@ -134,27 +139,43 @@ if [[ ! -f "$Config" ]] || ! "$PHPBin" -r '$c=json_decode(file_get_contents($arg
     chmod 0644 "$ConfigTmp"; mv -fT -- "$ConfigTmp" "$Config"
 fi
 # Never enroll an unknown core; a local profile can only be seeded from reviewed hashes.
+printf '\n===== COMPATIBILITY CHECK =====\n'
 ProfileStatus=0
 "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" "--prepare-profile=$BitrixRoot" || ProfileStatus=$?
 runuser -u "$RunUser" -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" --self-test
 if [[ $ProfileStatus != 0 ]] || ! runuser -u "$RunUser" -- "$PHPBin" "$InstallDir/bitrix_redis_cleanup.php" "--root=$BitrixRoot" --check; then
     echo 'Installed, but compatibility not approved. Diagnostics only; cron not changed. Apply will fail closed.' >&2; exit 1
 fi
-echo 'Compatibility check passed. Run diagnostics before enabling recurring deletion.'
+echo 'Compatibility check passed.'
+printf '\n===== AUTOMATIC CLEANUP (CRON) =====\n'
 DefaultTime=02:15
 Existing=no
 CronMode=children
 if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     [[ -f "$CronFile" && ! -L "$CronFile" ]] || error 'Unsafe cron file'
     grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
-    # Recognize the daily schedule generated by our previous installer.
-    OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' "$CronFile")
-    [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
-    DefaultTime=$OldSchedule; Existing=yes
-    # Keep the current mode until combined cleanup is approved.
-    OldMode=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {for(i=7;i<=NF;i++) if($i ~ /^--mode=/) print substr($i,8)}' "$CronFile")
-    [[ "$OldMode" == children || "$OldMode" == auto ]] || error 'Unrecognized existing cron mode; review manually'
-    CronMode=$OldMode
+    # Match the installed script as a complete field, not a comment or a substring.
+    CronEntry=$(awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
+        /^[[:space:]]*#/ {next}
+        {for(i=7;i<=NF;i++) if($i==script){print;break}}
+    ' "$CronFile")
+    [[ -n "$CronEntry" && "$CronEntry" != *$'\n'* ]] || error 'Missing or ambiguous cleanup command in managed cron file; review manually'
+    Existing=yes
+    if [[ "$ConfigureCron" == yes ]]; then
+        # Only explicit reconfiguration needs to parse the generated daily schedule.
+        OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' <<< "$CronEntry")
+        [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
+        DefaultTime=$OldSchedule
+        OldMode=$(awk '{for(i=7;i<=NF;i++) if($i ~ /^--mode=/) print substr($i,8)}' <<< "$CronEntry")
+        [[ "$OldMode" == children || "$OldMode" == auto ]] || error 'Unrecognized existing cron mode; review manually'
+        CronMode=$OldMode
+        # Do not replace files containing other active commands or custom directives.
+        awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
+            /^[[:space:]]*($|#)/ {next}
+            /^SHELL=\/bin\/bash$/ || /^PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin$/ {next}
+            {found=0; for(i=7;i<=NF;i++) if($i==script) found=1; if(!found) exit 1}
+        ' "$CronFile" || error 'Additional cron configuration detected; review manually'
+    fi
 fi
 write_cron(){
     local schedule=$1 mode=$2 hour minute
@@ -182,21 +203,28 @@ confirm_auto(){
     echo 'Enable combined cleanup only if no old-format cache clients share this Redis database and SID.'
     ask 'Enable automatic daily cleanup of stale and obsolete cache indexes?'
 }
-if [[ "$Existing" == yes ]]; then
+if [[ "$ConfigureCron" == no && "$Existing" == yes ]]; then
+    echo "Existing cron job retained: $CronFile"
+    printf '%s\n' "$CronEntry"
+    echo 'To change the schedule or enable combined cleanup: bash install.sh --configure-cron'
+elif [[ "$ConfigureCron" == no && "$ExistingInstall" == yes ]]; then
+    echo 'No managed cron job found. Automatic cleanup remains disabled.'
+    echo 'To enable it: bash install.sh --configure-cron'
+elif [[ "$Existing" == yes ]]; then
+    echo "Existing daily cleanup: $DefaultTime (mode=$CronMode)."
     schedule=$DefaultTime
-    if ask "Change existing daily cleanup time ($DefaultTime)?"; then
-        read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
+    read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
+    if [[ "$CronMode" == children ]]; then
+        echo
+        if confirm_auto; then CronMode=auto; fi
     fi
-    if [[ "$CronMode" == auto ]]; then
-        echo 'Existing automatic cleanup retained (legacy + children).'
-    elif confirm_auto; then
-        CronMode=auto
+    if [[ "$schedule" == "$DefaultTime" && "$CronMode" == "$OldMode" ]]; then
+        echo 'Cron unchanged.'
     else
-        echo 'Existing children-only cleanup retained.'
+        write_cron "$schedule" "$CronMode"
     fi
-    write_cron "$schedule" "$CronMode"
 elif confirm_auto; then
     read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
     write_cron "$schedule" auto
 else echo 'Cron unchanged.'; fi
-printf 'Installation complete. Diagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"
+printf '\n===== INSTALLATION COMPLETE =====\nDiagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"

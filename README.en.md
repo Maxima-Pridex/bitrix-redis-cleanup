@@ -24,7 +24,7 @@ Choose the installation directory (Enter = beside the installer), Bitrix documen
 
 To update from GitHub, run `bash install.sh` from the installed directory. Files are compared by SHA-256 and changes require confirmation. No GitHub Release is required. `config.json`, compatibility profile, logs and traversal state are preserved. For a local update, extract the archive separately and specify the previous installation directory.
 
-When upgrading 1.1.x or 1.2.0 to 1.2.1, run the new installer from a downloaded archive once (or repeat `bash install.sh` after a normal update) to use the new cron configuration. The existing time is retained. Migration from children to auto needs one general confirmation of combined cleanup; declining retains the previous mode. An existing auto job is retained without reconfirmation.
+Normal updates leave the existing cron job unchanged, without schedule or mode prompts. A previously disabled job stays disabled. To explicitly configure cron (including migration from `children` to `auto`), run `bash install.sh --configure-cron` in the installed directory. Migration to `auto` requires one general confirmation of combined cleanup.
 
 When migrating from 1.0.0, use the **new** installer from a downloaded archive for the first update, specifying the existing installation directory. The old installer cannot create the compatibility profile. The 1.0.0 cursor is migrated only if the original profile, settings and Redis process identity match; otherwise traversal restarts.
 
@@ -85,7 +85,7 @@ Clean parents after children. Other formats, version keys, BL, internal queues a
 
 ## Cron and logging
 
-The installer offers a daily cleanup time (02:15 by default, server timezone). Choose a time outside backups. Existing schedules are preserved unless a change is confirmed. Disable with `bash install.sh --disable-cron`.
+The installer offers a daily cleanup time (02:15 by default, server timezone). Choose a time outside backups. Updates leave the existing job unchanged. Configure with `bash install.sh --configure-cron`. Disable with `bash install.sh --disable-cron`.
 
 `/etc/cron.d/bitrix-redis-cleanup` runs combined cleanup (`--mode=auto`) after general approval of automatic cleanup, provided no v1 clients share the same Redis database and SID. An existing children-only job is retained if migration to auto is declined. Shared internal limits are 30 minutes or 500,000 indexes. The combined job gives legacy up to five minutes and 50,000 indexes (at most one sixth of the time and one tenth of the index budget), then children receives the remaining budget. Limits are checked at SCAN page boundaries and may be slightly exceeded. Mode-specific cursors survive updates. Background persistence or errors prevent the next phase. After a full legacy traversal, the next pass starts at zero, even when no old keys were found. Normal termination of each phase logs the reason and cursor; `AUTO END` records the combined result. GNU timeout is an emergency guard at 32 minutes, followed by up to 15 seconds before forced termination. Its signal is reported to cron STDERR; a final PHP log entry is not guaranteed after forced termination.
 
