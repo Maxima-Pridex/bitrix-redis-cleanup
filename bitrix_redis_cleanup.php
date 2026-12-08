@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -105,6 +105,24 @@ function tokenFingerprint(string $source): string {
         } else $normalized[]=$t;
     }
     return hash('sha256',serialize($normalized));
+}
+// Version metadata is informational: never execute the site's PHP version file.
+function parseMainVersion(string $source): string {
+    $tokens=array_values(array_filter(token_get_all($source),static fn($t)=>!is_array($t)||!in_array($t[0],[T_WHITESPACE,T_COMMENT,T_DOC_COMMENT],true)));
+    $versions=[];
+    for($i=0;$i+6<count($tokens);++$i) {
+        $t=$tokens[$i]; $name=$tokens[$i+2]; $value=$tokens[$i+4];
+        if(!is_array($t)||$t[0]!==T_STRING||strcasecmp($t[1],'define')!==0||$tokens[$i+1]!=='('||$tokens[$i+3]!==','||$tokens[$i+5]!==')'||$tokens[$i+6]!==';') continue;
+        if(!is_array($name)||$name[0]!==T_CONSTANT_ENCAPSED_STRING||!in_array($name[1],["'SM_VERSION'",'"SM_VERSION"'],true)) continue;
+        if(!is_array($value)||$value[0]!==T_CONSTANT_ENCAPSED_STRING||preg_match('~\A([\'\"])([0-9]+(?:\.[0-9]+){1,3})\1\z~D',$value[1],$m)!==1) return 'unknown';
+        $versions[]=$m[2];
+    }
+    return count($versions)===1?$versions[0]:'unknown';
+}
+function mainVersion(string $root): string {
+    $path=$root.'/bitrix/modules/main/classes/general/version.php';
+    $source=@file_get_contents($path,false,null,0,65537);
+    return is_string($source)&&strlen($source)<=65536?parseMainVersion($source):'unknown';
 }
 function sourceSnapshot(string $root): array {
     $raw=[]; $tokens=[]; $version=null;
@@ -283,8 +301,13 @@ function selfTest(): void {
     insist(fmtStats(['indexes'=>180740,'invalid'=>0])==='indexes=180 740; invalid=0','stats format');
     insist(tokenFingerprint('<?php $a = 1; // comment')===tokenFingerprint('<?php $a=1;'),'comment/whitespace compatibility');
     insist(tokenFingerprint('<?php $a=1;')!==tokenFingerprint('<?php $a=2;'),'semantic change detection');
+    insist(parseMainVersion('<?php define("SM_VERSION", "26.1100.0"); define("SM_VERSION_DATE", "2026-10-09 11:01:03");')==='26.1100.0','main version');
+    insist(parseMainVersion("<?php /* define('SM_VERSION','1.2.3'); */ define ( 'SM_VERSION', '26.1100.1' );")==='26.1100.1','main version comments');
+    insist(parseMainVersion('<?php define("SM_VERSION", getenv("VERSION"));')==='unknown','dynamic version');
+    insist(parseMainVersion('<?php define("SM_VERSION", "26.1100.0"); define("SM_VERSION", "26.1100.1");')==='unknown','ambiguous version');
+    insist(parseMainVersion('<?php // missing version')==='unknown','missing version');
     insist(stateReadTestMigration(),'checkpoint migration');
-    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, formatting; no Redis connection)\n";
+    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, version metadata, formatting; no Redis connection)\n";
 }
 function stateReadTestMigration(): bool {
     $f=tempnam(sys_get_temp_dir(),'brc-'); if($f===false)return false;
@@ -292,7 +315,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.2.0
+bitrix-redis-cleanup 1.2.1
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
@@ -317,16 +340,16 @@ function main(array $args): int {
         $lock=fopen(__DIR__.'/state/cleanup.lock','c'); insist(is_resource($lock) && flock($lock,LOCK_EX|LOCK_NB),'Another run is active or lock unavailable');
         $root=realpath($o['root']); insist(is_string($root),'Invalid Bitrix root');
         insist(extension_loaded('redis'),'Missing PHP Redis extension');
-        $snapshot=sourceSnapshot($root); $approved=compatibility($root,$snapshot);
+        $snapshot=sourceSnapshot($root); $approved=compatibility($root,$snapshot); $mainVersion=mainVersion($root);
         if(!$approved) {logLine('WARNING: source not approved; known-format diagnostics only',true); insist(!$o['apply'],'Deletion blocked until source compatibility is reviewed');}
         $p=configCheck($root); $r=connectProfile($p); $d=decoder($p);
         $run=infoSection($r,'server')['run_id']??null; insist(is_string($run) && $run!=='','Redis run_id unavailable');
-        if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
+        if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' main_version='.$mainVersion.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
         $auto=$o['mode']==='auto';
         $modes=$auto?['legacy','children']:[$o['mode']];
         $deadline=$start+$o['seconds']; $totalIndexes=0; $finished=[]; $overallStop='completed';
         $legacy=legacyBudget($o['limit'],$o['seconds']);
-        if($auto) logLine('AUTO START version='.VERSION.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; legacy_limit='.fmtCount($legacy['limit']).' ; legacy_seconds='.$legacy['seconds']);
+        if($auto) logLine('AUTO START version='.VERSION.' main_version='.$mainVersion.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; legacy_limit='.fmtCount($legacy['limit']).' ; legacy_seconds='.$legacy['seconds']);
         foreach($modes as $mode) {
             $s=null;
             $phaseStart=$auto?microtime(true):$start;
@@ -344,7 +367,7 @@ function main(array $args): int {
             $cursor=$o['resume']?stateRead($file,$id,$o['reset'],$approved?previousIdentity($root,$p,$run,$mode,$apply,$snapshot):null):($o['cursor']??'0'); $initial=$cursor;
             $s=['indexes'=>0,'members'=>0,'absent'=>0,'live'=>0,'removed'=>0,'invalid'=>0,'large_skipped'=>0,'other_skipped'=>0,'pages'=>0,'legacy_candidates'=>0,'legacy_unlinked'=>0];
             $before=infoSection($r,'memory')['used_memory']??null;
-            logLine('START version='.VERSION.' mode='.$mode.' '.($apply?'APPLY':'DRY-RUN').' cursor='.$cursor.' run_id='.$run.' used_memory_before='.$before.' ('.fmtBytes($before).')');
+            logLine('START version='.VERSION.' main_version='.$mainVersion.' mode='.$mode.' '.($apply?'APPLY':'DRY-RUN').' cursor='.$cursor.' run_id='.$run.' used_memory_before='.$before.' ('.fmtBytes($before).')');
             $stop='completed'; $lastCheckpoint=microtime(true); $lastProgress=$lastCheckpoint;
             do {
                 if(microtime(true)>=$phaseDeadline){$stop='time limit';break;}

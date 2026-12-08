@@ -151,7 +151,7 @@ if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     OldSchedule=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {printf "%02d:%02d\n",$2,$1}' "$CronFile")
     [[ "$OldSchedule" =~ ^([0-9]{2}):([0-9]{2})$ ]] || error 'Unrecognized existing cron schedule; review manually'
     DefaultTime=$OldSchedule; Existing=yes
-    # Keep an already approved combined job; require explicit opt-in on migration.
+    # Keep the current mode until combined cleanup is approved.
     OldMode=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*" {for(i=7;i<=NF;i++) if($i ~ /^--mode=/) print substr($i,8)}' "$CronFile")
     [[ "$OldMode" == children || "$OldMode" == auto ]] || error 'Unrecognized existing cron mode; review manually'
     CronMode=$OldMode
@@ -175,25 +175,28 @@ write_cron(){
     echo "Cron configured: $CronFile (daily $schedule, server timezone, mode=$mode)"
     if command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then echo 'WARNING: cron service not active.'; fi
 }
-choose_mode(){
-    if [[ "$CronMode" == auto ]]; then
-        echo 'Existing combined cleanup retained (legacy + children).'
-        if ask 'Disable online legacy cleanup and keep children only?'; then CronMode=children; fi
-    elif ask 'Also remove obsolete v1 indexes online (UNLINK), confirming no old-format cache clients remain?'; then
-        CronMode=auto
-    fi
+# One common approval for new combined jobs or migration from children-only.
+# A compatible local kernel cannot establish whether other applications share its Redis/SID.
+confirm_auto(){
+    echo 'Current cache format: v1.1 (compatible); obsolete v1 indexes can be removed.'
+    echo 'Enable combined cleanup only if no old-format cache clients share this Redis database and SID.'
+    ask 'Enable automatic daily cleanup of stale and obsolete cache indexes?'
 }
 if [[ "$Existing" == yes ]]; then
     schedule=$DefaultTime
     if ask "Change existing daily cleanup time ($DefaultTime)?"; then
         read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
     fi
-    # The approved update refreshes the command while retaining the schedule.
-    choose_mode
+    if [[ "$CronMode" == auto ]]; then
+        echo 'Existing automatic cleanup retained (legacy + children).'
+    elif confirm_auto; then
+        CronMode=auto
+    else
+        echo 'Existing children-only cleanup retained.'
+    fi
     write_cron "$schedule" "$CronMode"
-elif ask 'Enable automatic daily index cleanup (writes to Redis)?'; then
+elif confirm_auto; then
     read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
-    choose_mode
-    write_cron "$schedule" "$CronMode"
+    write_cron "$schedule" auto
 else echo 'Cron unchanged.'; fi
 printf 'Installation complete. Diagnostic command:\nrunuser -u %s -- %s %s/bitrix_redis_cleanup.php --limit=1000 --seconds=60\n' "$RunUser" "$PHPBin" "$InstallDir"
