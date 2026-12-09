@@ -1,6 +1,8 @@
 /state/
 /*.log
 /*.log.1
+/*.log-*
+/*.log.*
 /cleanup.php
 /cleanup.php.bak.*
 /.new.*

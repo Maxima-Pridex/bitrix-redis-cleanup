@@ -4,25 +4,28 @@ set -Eeuo pipefail
 umask 022
 [[ $EUID -eq 0 ]] || { echo 'Run install.sh as root.' >&2; exit 1; }
 ScriptDir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-Files=(bitrix_redis_cleanup.php install.sh README.md README.en.md LICENSE .gitignore)
+Files=(bitrix_redis_cleanup.php install.sh README.md README.en.md LICENSE .gitignore logrotate.conf)
 CronFile=/etc/cron.d/bitrix-redis-cleanup
-TempDir=''; Staged=(); CronTmp=''
-cleanup(){ local f; for f in "${Staged[@]}"; do rm -f -- "$f"; done; [[ -z "$TempDir" ]] || rm -rf -- "$TempDir"; [[ -z "$CronTmp" ]] || rm -f -- "$CronTmp"; }
+LogrotateFile=/etc/logrotate.d/bitrix-redis-cleanup
+TempDir=''; Staged=(); CronTmp=''; LogrotateTmp=''
+cleanup(){ local f; for f in "${Staged[@]}"; do rm -f -- "$f"; done; [[ -z "$TempDir" ]] || rm -rf -- "$TempDir"; [[ -z "$CronTmp" ]] || rm -f -- "$CronTmp"; [[ -z "$LogrotateTmp" ]] || rm -f -- "$LogrotateTmp"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 error(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ask(){ local response; read -r -p "$1 [y/N]: " response || error 'Confirmation unavailable'; [[ "$response" =~ ^([yY]|[yY][eE][sS])$ ]]; }
 [[ -t 0 ]] || error 'Interactive terminal required'
-for tool in php sha256sum stat install runuser realpath mktemp flock timeout; do command -v "$tool" >/dev/null || error "Missing command: $tool"; done
+for tool in php sha256sum stat install runuser realpath mktemp flock timeout logrotate; do command -v "$tool" >/dev/null || error "Missing command: $tool"; done
 PHPBin=$(realpath "$(command -v php)")
 TimeoutBin=$(realpath "$(command -v timeout)")
 [[ "$TimeoutBin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || error 'Unsupported timeout path'
 SourceDir=$ScriptDir
 Remote=no
+InternalHandoff=no
 [[ $# -eq 0 ]] || error 'Usage: bash install.sh'
 # Internal handoff only: the parent owns the downloaded archive and cleans it up.
 if [[ -n "${BRC_INTERNAL_UPDATE_TARGET:-}" ]]; then
+    InternalHandoff=yes
     InstallDir=$BRC_INTERNAL_UPDATE_TARGET
     unset BRC_INTERNAL_UPDATE_TARGET
     UpdateParent=$(dirname -- "$ScriptDir")
@@ -51,6 +54,21 @@ if [[ "$Remote" == yes ]]; then
     curl --fail --location --show-error --silent --retry 2 -o "$archive" "$URL"
     # Only extract named files, never archive paths, links or arbitrary tree entries.
     for name in "${Files[@]}"; do tar -xOzf "$archive" "bitrix-redis-cleanup-main/$name" > "$SourceDir/$name" || error "Missing remote file $name"; done
+fi
+# An older installed version may download only its own allowlisted filenames.
+# Its secure, still-present GitHub archive contains the full new release. During
+# handoff, recover newly added allowlisted files from that SAME archive, so a
+# 1.2.4 -> 1.2.5 update does not require a manual ZIP download.
+if [[ "$InternalHandoff" == yes ]]; then
+    command -v tar >/dev/null || error 'tar required for upgrade handoff'
+    HandoffArchive=$UpdateParent/source.tar.gz
+    [[ -f "$HandoffArchive" && ! -L "$HandoffArchive" && $(stat -c %u -- "$HandoffArchive") == 0 ]] || error 'Missing/unsafe upgrade archive'
+    for name in "${Files[@]}"; do
+        if [[ ! -e "$SourceDir/$name" && ! -L "$SourceDir/$name" ]]; then
+            tar -xOzf "$HandoffArchive" "bitrix-redis-cleanup-main/$name" > "$SourceDir/$name" \
+                || error "New release file missing from upgrade archive: $name"
+        fi
+    done
 fi
 for name in "${Files[@]}"; do [[ -f "$SourceDir/$name" && ! -L "$SourceDir/$name" ]] || error "Missing/unsafe source: $name"; done
 hash_file(){ local s; s=$(sha256sum -- "$1"); printf '%s' "${s%% *}"; }
@@ -94,6 +112,7 @@ fi
 [[ "$RunUser" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] && id "$RunUser" >/dev/null 2>&1 || error 'Invalid runtime user'
 [[ $(id -u "$RunUser") != 0 ]] || error 'Runtime user must not be root'
 BitrixGroup=$(id -gn "$RunUser")
+[[ "$BitrixGroup" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || error 'Unsupported runtime group name for logrotate'
 BitrixRoot=${BitrixRoot%/}
 [[ "$BitrixRoot" =~ ^/[a-zA-Z0-9_./-]+$ && "$BitrixRoot" != '/' && "$(realpath -ms -- "$BitrixRoot")" == "$BitrixRoot" ]] || error 'Use a canonical absolute Bitrix root without spaces'
 [[ "$InstallDir" != "$BitrixRoot" && "$InstallDir" != "$BitrixRoot/"* ]] || error 'Do not install inside the webroot'
@@ -143,6 +162,30 @@ case "$CronPlan" in
     new) echo 'Cron: new installation; automatic cleanup will be offered after compatibility validation.';;
     none) echo 'Cron: no managed job found; automatic cleanup will remain disabled.';;
 esac
+# Plan logrotate separately: never overwrite a rule owned by another application.
+secure_dir /etc/logrotate.d
+LogrotatePlan=new; LogrotateHash=''
+if [[ -e "$LogrotateFile" || -L "$LogrotateFile" ]]; then
+    [[ -f "$LogrotateFile" && ! -L "$LogrotateFile" && $(stat -c %u -- "$LogrotateFile") == 0 && $(stat -c %h -- "$LogrotateFile") == 1 ]] || error 'Unsafe logrotate file'
+    RuleMode=$(stat -c %a -- "$LogrotateFile"); (( (8#$RuleMode & 0022) == 0 )) || error 'Unsafe logrotate permissions'
+    grep -Fxq '# Managed by bitrix-redis-cleanup/install.sh' "$LogrotateFile" || error 'Existing logrotate rule is not managed by this installer'
+    grep -Fxq "# install_dir=$InstallDir" "$LogrotateFile" || error 'Existing logrotate rule belongs to another installation'
+    LogrotateHash=$(hash_file "$LogrotateFile")
+    LogrotatePlan=update
+fi
+printf 'Logrotate: %s (monthly, 12 archives, existing logs preserved).\n' "$LogrotatePlan"
+# Validate the rendered rule before asking for installation approval.
+LogrotatePreview=$(mktemp)
+RulePreview=$(<"$SourceDir/logrotate.conf")
+RulePreview=${RulePreview//@INSTALL_DIR@/$InstallDir}
+RulePreview=${RulePreview//@RUNTIME_USER@/$RunUser}
+RulePreview=${RulePreview//@RUNTIME_GROUP@/$BitrixGroup}
+printf '%s\n' "$RulePreview" > "$LogrotatePreview"
+if ! logrotate -d "$LogrotatePreview" >/dev/null 2>&1; then
+    rm -f -- "$LogrotatePreview"
+    error 'Invalid logrotate rule; installation not started'
+fi
+rm -f -- "$LogrotatePreview"
 printf '\nRuntime: config.json, compatibility.json, state/, logs (existing contents preserved).\n\n'
 ask 'Apply the planned installation/update?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
@@ -184,6 +227,23 @@ if [[ $ProfileStatus != 0 ]] || ! runuser -u "$RunUser" -- "$PHPBin" "$InstallDi
     echo 'Installed, but compatibility not approved. Diagnostics only; cron not changed. Apply will fail closed.' >&2; exit 1
 fi
 echo 'Compatibility check passed.'
+printf '\n===== LOGROTATE =====\n'
+secure_dir /etc/logrotate.d
+LogrotateTmp=$(mktemp /etc/logrotate.d/.bitrix-redis-cleanup.XXXXXXXX)
+Rule=$(<"$SourceDir/logrotate.conf")
+Rule=${Rule//@INSTALL_DIR@/$InstallDir}
+Rule=${Rule//@RUNTIME_USER@/$RunUser}
+Rule=${Rule//@RUNTIME_GROUP@/$BitrixGroup}
+printf '%s\n' "$Rule" > "$LogrotateTmp"
+chown root:root "$LogrotateTmp"; chmod 0644 "$LogrotateTmp"
+logrotate -d "$LogrotateTmp" >/dev/null 2>&1 || error 'Invalid logrotate rule; not installed'
+if [[ "$LogrotatePlan" == update ]]; then
+    [[ -f "$LogrotateFile" && ! -L "$LogrotateFile" && $(hash_file "$LogrotateFile") == "$LogrotateHash" ]] || error 'Logrotate rule changed during installation'
+else
+    [[ ! -e "$LogrotateFile" && ! -L "$LogrotateFile" ]] || error 'Logrotate rule appeared during installation'
+fi
+mv -fT -- "$LogrotateTmp" "$LogrotateFile"; LogrotateTmp=''
+echo "Logrotate configured: $LogrotateFile"
 printf '\n===== AUTOMATIC CLEANUP (CRON) =====\n'
 DefaultTime=02:15
 write_new_cron(){

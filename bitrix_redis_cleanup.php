@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -255,21 +255,82 @@ function fmtStats(array $stats): string {
     foreach($stats as $name=>$value) $fields[]=$name.'='.fmtCount($value);
     return implode('; ',$fields);
 }
+// Optional operating-system metrics. Missing SWAP/ZRAM is normal, never a cleanup error.
+function parseProcMetrics(string $text, bool $kilobytes): array {
+    $result=[];
+    foreach(explode("\n",$text) as $line) {
+        if(preg_match('/^([A-Za-z_][A-Za-z_0-9]*):?\s+(\d+)(?:\s+kB)?\s*$/D',$line,$m)===1)
+            $result[$m[1]]=(int)$m[2]*($kilobytes?1024:1);
+    }
+    return $result;
+}
+function systemMetrics(?string $memText=null, ?string $vmText=null, ?array $zramDevices=null): array {
+    $m=parseProcMetrics($memText??((string)(@file_get_contents('/proc/meminfo')?:'')),true);
+    $v=parseProcMetrics($vmText??((string)(@file_get_contents('/proc/vmstat')?:'')),false);
+    $swapTotal=$m['SwapTotal']??null; $swapFree=$m['SwapFree']??null;
+    $out=[
+        'ram_total'=>$m['MemTotal']??'N/A',
+        'ram_available'=>$m['MemAvailable']??'N/A',
+        'swap_total'=>$swapTotal??'N/A',
+        'swap_used'=>is_int($swapTotal)&&is_int($swapFree)?max(0,$swapTotal-$swapFree):'N/A',
+        'pswpin'=>$v['pswpin']??'N/A', 'pswpout'=>$v['pswpout']??'N/A',
+        'zram_enabled'=>0, 'zram_data'=>0, 'zram_compressed'=>0, 'zram_memory'=>0
+    ];
+    $devices=$zramDevices??glob('/sys/block/zram[0-9]*',GLOB_ONLYDIR);
+    if($devices===false) { $out['zram_enabled']='N/A'; foreach(['zram_data','zram_compressed','zram_memory'] as $k)$out[$k]='N/A'; return $out; }
+    foreach($devices as $dev) {
+        if(!is_string($dev))continue;
+        $size=@file_get_contents($dev.'/disksize');
+        if(!is_string($size)||!ctype_digit(trim($size))||((int)trim($size))<=0) continue;
+        $out['zram_enabled']=1;
+        $mm=@file_get_contents($dev.'/mm_stat');
+        $parts=is_string($mm)?preg_split('/\s+/',trim($mm)):[];
+        if(!is_array($parts) || count($parts)<3 || !ctype_digit($parts[0]) || !ctype_digit($parts[1]) || !ctype_digit($parts[2])) {
+            foreach(['zram_data','zram_compressed','zram_memory'] as $k)$out[$k]='N/A';
+            continue;
+        }
+        foreach(['zram_data','zram_compressed','zram_memory'] as $i=>$key)
+            if(is_int($out[$key]))$out[$key]+=(int)$parts[$i];
+    }
+    return $out;
+}
+function autoMetrics(Redis $redis, int $db): string {
+    $out=['redis_keys'=>'N/A','redis_expires'=>'N/A','redis_memory'=>'N/A','lazyfree_pending'=>'N/A'];
+    try {
+        $info=$redis->info('keyspace');
+        if(is_array($info)) {
+            $dbinfo=$info['db'.$db]??null;
+            if($dbinfo===null){$out['redis_keys']=0;$out['redis_expires']=0;}
+            elseif(is_array($dbinfo)) {
+                if(isset($dbinfo['keys'])&&is_numeric($dbinfo['keys']))$out['redis_keys']=(int)$dbinfo['keys'];
+                if(isset($dbinfo['expires'])&&is_numeric($dbinfo['expires']))$out['redis_expires']=(int)$dbinfo['expires'];
+            } elseif(is_string($dbinfo)) {
+                foreach(['keys'=>'redis_keys','expires'=>'redis_expires'] as $field=>$output)
+                    if(preg_match('/(?:^|,)'.preg_quote($field,'/').'=(\d+)(?:,|$)/',$dbinfo,$match)===1)$out[$output]=(int)$match[1];
+            }
+        }
+    } catch(Throwable) { /* Statistics must not interrupt cleanup. */ }
+    try {
+        $info=$redis->info('memory');
+        if(is_array($info)) {
+            if(isset($info['used_memory'])&&is_numeric($info['used_memory']))$out['redis_memory']=(int)$info['used_memory'];
+            if(isset($info['lazyfree_pending_objects'])&&is_numeric($info['lazyfree_pending_objects']))$out['lazyfree_pending']=(int)$info['lazyfree_pending_objects'];
+        }
+    } catch(Throwable) { /* Statistics must not interrupt cleanup. */ }
+    try { $out+=systemMetrics(); } catch(Throwable) { /* Logging is best effort. */ }
+    return implode(' ',array_map(static fn($key,$value)=>$key.'='.$value,array_keys($out),array_values($out)));
+}
 function logLine(string $msg,bool $error=false): void {
     $line=date('c').' '.$msg.PHP_EOL;
-    $file=__DIR__.'/bitrix_redis_cleanup.log'; $old=$file.'.1';
-    // Both files are pre-created by the installer: the code directory is not writable by bitrix.
+    $file=__DIR__.'/bitrix_redis_cleanup.log';
+    // Open for each line; system logrotate renames the file and creates a new one.
     if(is_file($file) && !is_link($file)) {
-        $fp=@fopen($file,'c+');
+        $fp=@fopen($file,'a');
         if($fp!==false) {
             try {
                 if(flock($fp,LOCK_EX)) {
-                    $size=fstat($fp)['size']??0;
-                    if($size>=5*1024*1024 && is_file($old) && !is_link($old)) {
-                        $back=@fopen($old,'wb');
-                        if($back!==false) { rewind($fp); $copied=stream_copy_to_stream($fp,$back); fclose($back); if($copied===$size) ftruncate($fp,0); }
-                    }
-                    fseek($fp,0,SEEK_END); if(fwrite($fp,$line)!==strlen($line)) fwrite(STDERR,"WARNING: log write incomplete\n"); fflush($fp);
+                    if(fwrite($fp,$line)!==strlen($line)) fwrite(STDERR,"WARNING: log write incomplete\n");
+                    fflush($fp);
                 } else fwrite(STDERR,"WARNING: log lock failed\n");
             } finally { fclose($fp); }
         } else fwrite(STDERR,"WARNING: cannot open log file\n");
@@ -307,7 +368,20 @@ function selfTest(): void {
     insist(parseMainVersion('<?php define("SM_VERSION", "26.1100.0"); define("SM_VERSION", "26.1100.1");')==='unknown','ambiguous version');
     insist(parseMainVersion('<?php // missing version')==='unknown','missing version');
     insist(stateReadTestMigration(),'checkpoint migration');
-    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, version metadata, formatting; no Redis connection)\n";
+    $metrics=systemMetrics("MemTotal: 10240 kB\nMemAvailable: 2048 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", "pswpin 12\npswpout 24\n", []);
+    insist($metrics['ram_total']===10485760 && $metrics['ram_available']===2097152 && $metrics['swap_total']===0 && $metrics['swap_used']===0,'memory metrics');
+    insist($metrics['zram_enabled']===0 && $metrics['zram_memory']===0 && $metrics['pswpin']===12 && $metrics['pswpout']===24,'optional swap/zram metrics');
+    $zramFixture=sys_get_temp_dir().'/brc-zram-'.bin2hex(random_bytes(6));
+    insist(mkdir($zramFixture,0700),'zram fixture');
+    try {
+        file_put_contents($zramFixture.'/disksize','8388608');
+        file_put_contents($zramFixture.'/mm_stat','4096000 1024000 1100000 0 0 0 0 0');
+        $withSwap=systemMetrics("SwapTotal: 2048 kB\nSwapFree: 512 kB\n",'',[$zramFixture]);
+        insist($withSwap['swap_used']===1572864 && $withSwap['zram_enabled']===1 && $withSwap['zram_memory']===1100000 && $withSwap['zram_compressed']===1024000 && $withSwap['zram_data']===4096000,'zram metrics');
+    } finally { @unlink($zramFixture.'/disksize'); @unlink($zramFixture.'/mm_stat'); @rmdir($zramFixture); }
+    $unknown=systemMetrics('', '', []);
+    insist($unknown['swap_used']==='N/A' && $unknown['zram_enabled']===0,'missing metric handling');
+    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, version metadata, formatting, system metrics; no Redis connection)\n";
 }
 function stateReadTestMigration(): bool {
     $f=tempnam(sys_get_temp_dir(),'brc-'); if($f===false)return false;
@@ -315,7 +389,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.2.4
+bitrix-redis-cleanup 1.2.5
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
@@ -336,7 +410,7 @@ function main(array $args): int {
     $o=options($args); $start=microtime(true); $lock=null; $r=null; $s=null;
     try {
         insist(effectiveUid()!==0,'Run as configured unprivileged user, not root');
-        insist(is_writable(__DIR__.'/bitrix_redis_cleanup.log') && is_writable(__DIR__.'/bitrix_redis_cleanup.log.1'),'Log files not writable; run installer');
+        insist(is_writable(__DIR__.'/bitrix_redis_cleanup.log'),'Log file not writable; run installer');
         $lock=fopen(__DIR__.'/state/cleanup.lock','c'); insist(is_resource($lock) && flock($lock,LOCK_EX|LOCK_NB),'Another run is active or lock unavailable');
         $root=realpath($o['root']); insist(is_string($root),'Invalid Bitrix root');
         insist(extension_loaded('redis'),'Missing PHP Redis extension');
@@ -350,6 +424,7 @@ function main(array $args): int {
         $deadline=$start+$o['seconds']; $totalIndexes=0; $finished=[]; $overallStop='completed';
         $legacy=legacyBudget($o['limit'],$o['seconds']);
         if($auto) logLine('AUTO START version='.VERSION.' main_version='.$mainVersion.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; legacy_limit='.fmtCount($legacy['limit']).' ; legacy_seconds='.$legacy['seconds']);
+        if($auto) logLine('AUTO STATS BEFORE '.autoMetrics($r,$p['db']));
         foreach($modes as $mode) {
             $s=null;
             $phaseStart=$auto?microtime(true):$start;
@@ -438,8 +513,9 @@ function main(array $args): int {
             if($stop==='persistence busy')break;
         }
         if($auto) logLine('AUTO END stop='.$overallStop.' ; indexes='.fmtCount($totalIndexes).' ; duration='.fmtDuration(microtime(true)-$start).' ; phases='.implode(', ',$finished));
+        if($auto) logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));
         return 0;
-    } catch(Throwable $e) { if(is_array($s)){logLine('PARTIAL SUMMARY '.fmtStats($s));logLine('PARTIAL '.json_encode($s));}logLine('ERROR: '.$e->getMessage(),true);return 1; }
+    } catch(Throwable $e) { if(is_array($s)){logLine('PARTIAL SUMMARY '.fmtStats($s));logLine('PARTIAL '.json_encode($s));}logLine('ERROR: '.$e->getMessage(),true);if(($auto??false)&&$r instanceof Redis)logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));return 1; }
     finally{if(is_resource($lock))fclose($lock);}
 }
 if(PHP_SAPI!=='cli'){http_response_code(403);exit;}
