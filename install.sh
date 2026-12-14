@@ -127,38 +127,22 @@ for name in "${Files[@]}"; do
     else printf '  UNCHANGED  %s\n' "$name"; fi
 done
 # Plan any cron change before the common installation confirmation.
-CronPlan=none; CronEntry=''; CronHash=''; NewCronEntry=''
+CronPlan=none; CronEntry=''
 if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     [[ -f "$CronFile" && ! -L "$CronFile" && $(stat -c %u -- "$CronFile") == 0 && $(stat -c %h -- "$CronFile") == 1 ]] || error 'Unsafe cron file'
     CronPerm=$(stat -c %a -- "$CronFile"); (( (8#$CronPerm & 0022) == 0 )) || error 'Unsafe cron permissions'
     grep -Fxq "# install_dir=$InstallDir" "$CronFile" || error 'Existing cron belongs to another installation'
-    CronHash=$(hash_file "$CronFile")
     CronEntry=$(awk -v script="$InstallDir/bitrix_redis_cleanup.php" '
         /^[[:space:]]*#/ {next}
         {for(i=7;i<=NF;i++) if($i==script){print;break}}
     ' "$CronFile")
     CronPlan=retain
-    # Only migrate the exact standard children command; never rewrite a custom job.
-    if [[ -n "$CronEntry" && "$CronEntry" != *$'\n'* ]]; then
-        read -r cm ch cdow cmon cw command <<< "$CronEntry"
-        StandardCommand="$RunUser $TimeoutBin --verbose --kill-after=15s 1920s $PHPBin $InstallDir/bitrix_redis_cleanup.php --root=$BitrixRoot --mode=children --apply --resume --limit=500000 --seconds=1800 >/dev/null"
-        if [[ "$cm" =~ ^[0-9]{1,2}$ && "$ch" =~ ^[0-9]{1,2}$ && "$cdow $cmon $cw" == '* * *' && "$command" == "$StandardCommand" ]]; then
-            if (( 10#$cm <= 59 && 10#$ch <= 23 )); then
-                CronPlan=migrate
-                NewCronEntry=${CronEntry/--mode=children/--mode=auto}
-            fi
-        fi
-    fi
 elif [[ "$ExistingInstall" == no ]]; then
     CronPlan=new
 fi
 printf '\n'
 case "$CronPlan" in
-    migrate)
-        echo 'Cron: existing schedule retained; standard children job will be upgraded to auto (legacy + children) after compatibility validation.'
-        echo 'Approve only if no old-format cache clients share this Redis database and SID.'
-        ;;
-    retain) echo 'Cron: existing configuration will be retained without changes.';;
+    retain) echo 'Cron: existing configuration will be retained without changes. Review the weekly schedule and budgets after updating.';;
     new) echo 'Cron: new installation; automatic cleanup will be offered after compatibility validation.';;
     none) echo 'Cron: no managed job found; automatic cleanup will remain disabled.';;
 esac
@@ -259,35 +243,28 @@ write_new_cron(){
         echo "# install_dir=$InstallDir"
         echo 'SHELL=/bin/bash'
         echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-        printf '%s %s * * * %s %s --verbose --kill-after=15s 1920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=auto --apply --resume --limit=500000 --seconds=1800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
+        printf '%s %s * * 0 %s %s --verbose --kill-after=15s 10920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=auto --apply --resume --reset --limit=10000000 --seconds=10800 >/dev/null\n' "$minute" "$hour" "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
     } > "$CronTmp"
     chown root:root "$CronTmp"; chmod 0644 "$CronTmp"
     mv -nT -- "$CronTmp" "$CronFile"
     [[ ! -e "$CronTmp" ]] || error 'Cron appeared during installation; left unchanged'
     CronTmp=''
-    echo "Cron configured: $CronFile (daily $schedule, server timezone, mode=auto)"
+    echo "Cron configured: $CronFile (Sunday $schedule, server timezone, mode=auto)"
 }
 case "$CronPlan" in
-    migrate)
-        secure_dir /etc/cron.d
-        [[ -f "$CronFile" && ! -L "$CronFile" && $(hash_file "$CronFile") == "$CronHash" ]] || error 'Cron changed during installation; left unchanged'
-        CronTmp=$(mktemp /etc/cron.d/.bitrix-redis-cleanup.XXXXXXXX)
-        awk -v old="$CronEntry" -v new="$NewCronEntry" '{if($0==old){print new; n++}else print} END{if(n!=1)exit 1}' "$CronFile" > "$CronTmp" || error 'Cannot safely migrate cron entry'
-        chown root:root "$CronTmp"; chmod --reference="$CronFile" "$CronTmp"
-        [[ -f "$CronFile" && ! -L "$CronFile" && $(hash_file "$CronFile") == "$CronHash" ]] || error 'Cron changed during installation; left unchanged'
-        mv -fT -- "$CronTmp" "$CronFile"; CronTmp=''
-        echo 'Cron upgraded: children -> auto. Existing schedule and limits retained.'
-        printf '%s\n' "$NewCronEntry"
-        ;;
     retain)
         echo "Existing cron retained: $CronFile"
         [[ -z "$CronEntry" ]] || printf '%s\n' "$CronEntry"
+        if [[ -n "$CronEntry" ]]; then
+            echo 'Recommended weekly schedule for 1.3.0 (adjust time to avoid backups/reboots; replace only the intended managed job):'
+            printf '15 2 * * 0 %s %s --verbose --kill-after=15s 10920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=auto --apply --resume --reset --limit=10000000 --seconds=10800 >/dev/null\n' "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
+        fi
         ;;
     new)
         echo 'Current cache format: v1.1 (compatible). Automatic cleanup includes obsolete v1 indexes.'
         echo 'Enable only if no old-format cache clients share this Redis database and SID.'
-        if ask 'Enable automatic daily cleanup?'; then
-            read -r -p "Daily cleanup time [$DefaultTime]: " schedule; schedule=${schedule:-$DefaultTime}
+        if ask 'Enable automatic weekly cleanup on Sundays?'; then
+            read -r -p "Sunday cleanup time [$DefaultTime] (avoid backups/reboots): " schedule; schedule=${schedule:-$DefaultTime}
             write_new_cron "$schedule"
         else echo 'Cron unchanged.'; fi
         ;;

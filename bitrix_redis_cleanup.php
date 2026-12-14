@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.2.5';
+const VERSION = '1.3.0';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -90,9 +90,18 @@ function options(array $args): array {
     insist(!$o['check'] || (!$o['apply'] && !$o['resume'] && $o['cursor']===null),'--check is read-only and cannot resume');
     return $o;
 }
-// Combined mode shares the existing total budget and lock. Reserve most of it for children.
-function legacyBudget(int $limit,int $seconds): array {
-    return ['limit'=>min(50000,max(1,intdiv($limit,10))), 'seconds'=>min(300,max(1,intdiv($seconds,6)))];
+// Automatic maintenance uses the full shared budget, in a fixed order.
+function phaseModes(string $mode): array { return $mode==='auto'?['legacy','children','parents']:[$mode]; }
+function phaseApply(bool $auto,string $mode,bool $requested): bool {
+    // Never delete parent references in automatic mode, even with --maintenance.
+    return $requested && !($auto && $mode==='parents');
+}
+function persistenceBusy(array $info): bool {
+    return !empty($info['rdb_bgsave_in_progress']) || !empty($info['aof_rewrite_in_progress']) || !empty($info['loading']);
+}
+function autoStatus(string $stop,array $finished,bool $attention): string {
+    return $stop!=='completed' || $finished!==['legacy:completed','children:completed','parents:completed']
+        ? 'incomplete' : ($attention?'attention':'complete');
 }
 function tokenFingerprint(string $source): string {
     $tokens=token_get_all($source); $normalized=[];
@@ -352,7 +361,12 @@ function selfTest(): void {
     insist(options([])['apply']===false,'dry-run default');
     insist(options(['--mode=legacy','--apply'])['apply']===true,'online legacy apply');
     insist(options(['--mode=auto','--apply','--resume'])['mode']==='auto','combined mode');
-    insist(legacyBudget(500000,1800)===['limit'=>50000,'seconds'=>300] && legacyBudget(2,2)===['limit'=>1,'seconds'=>1],'legacy budgets');
+    insist(phaseModes('auto')===['legacy','children','parents'] && phaseModes('parents')===['parents'],'phase order');
+    insist(phaseApply(true,'legacy',true) && phaseApply(true,'children',true) && !phaseApply(true,'parents',true),'automatic parents read-only');
+    insist(!phaseApply(true,'legacy',false) && !phaseApply(true,'children',false) && !phaseApply(true,'parents',false) && phaseApply(false,'parents',true),'manual and diagnostic modes');
+    insist(!persistenceBusy(['rdb_bgsave_in_progress'=>0,'aof_rewrite_in_progress'=>'0','loading'=>0]) && persistenceBusy(['rdb_bgsave_in_progress'=>1]) && persistenceBusy(['aof_rewrite_in_progress'=>1]) && persistenceBusy(['loading'=>1]),'persistence check');
+    $done=['legacy:completed','children:completed','parents:completed'];
+    insist(autoStatus('completed',$done,false)==='complete' && autoStatus('completed',$done,true)==='attention' && autoStatus('time limit',[],false)==='incomplete' && autoStatus('completed',array_slice($done,0,2),false)==='incomplete','automatic result');
     foreach([['--mode=parents','--apply'],['--mode=auto','--cursor=0'],['--mode=auto','--limit=1'],['--mode=auto','--seconds=1'],['--resume','--cursor=0'],['--limit=0'],['--apply','--check']] as $bad) { $rejected=false; try{options($bad);}catch(RuntimeException){$rejected=true;} insist($rejected,'unsafe args accepted'); }
     $tmp=tempnam(sys_get_temp_dir(),'brc-'); insist(is_string($tmp),'test temp file'); unlink($tmp);
     try{stateWrite($tmp,'a','42'); insist(stateRead($tmp,'a',false)==='42' && stateRead($tmp,'b',false)==='0' && stateRead($tmp,'a',true)==='0','checkpoint');}finally{if(is_file($tmp)) unlink($tmp);}
@@ -381,7 +395,7 @@ function selfTest(): void {
     } finally { @unlink($zramFixture.'/disksize'); @unlink($zramFixture.'/mm_stat'); @rmdir($zramFixture); }
     $unknown=systemMetrics('', '', []);
     insist($unknown['swap_used']==='N/A' && $unknown['zram_enabled']===0,'missing metric handling');
-    echo "Self-test OK (filters, options, checkpoints, compatibility fingerprints, version metadata, formatting, system metrics; no Redis connection)\n";
+    echo "Self-test OK (filters, options, phase order, parent safety, auto status, persistence, checkpoints, compatibility fingerprints, version metadata, formatting, system metrics; no Redis connection)\n";
 }
 function stateReadTestMigration(): bool {
     $f=tempnam(sys_get_temp_dir(),'brc-'); if($f===false)return false;
@@ -389,7 +403,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.2.5
+bitrix-redis-cleanup 1.3.0
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
@@ -398,7 +412,9 @@ php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|
   --help        This help
 Default: dry-run, child indexes only. Parents apply requires offline maintenance.
 Legacy apply: only known v1 indexes; verify no old-format cache clients remain.
-Auto: legacy then children, sharing the overall budget; no parent cleanup.
+Auto: full legacy, then children, then read-only parents within the shared budget.
+      Stops before later phases if a phase is incomplete; persistence wait up to 300s.
+      Exit 3: incomplete auto run or completed scan requiring review.
 Resume checkpoints are separate by mode and dry-run/apply. Limits checked at page boundaries.
 HELP;
     echo PHP_EOL;
@@ -420,10 +436,10 @@ function main(array $args): int {
         $run=infoSection($r,'server')['run_id']??null; insist(is_string($run) && $run!=='','Redis run_id unavailable');
         if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' main_version='.$mainVersion.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
         $auto=$o['mode']==='auto';
-        $modes=$auto?['legacy','children']:[$o['mode']];
+        $modes=phaseModes($o['mode']);
         $deadline=$start+$o['seconds']; $totalIndexes=0; $finished=[]; $overallStop='completed';
-        $legacy=legacyBudget($o['limit'],$o['seconds']);
-        if($auto) logLine('AUTO START version='.VERSION.' main_version='.$mainVersion.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; legacy_limit='.fmtCount($legacy['limit']).' ; legacy_seconds='.$legacy['seconds']);
+        $attention=false; $persistenceWait=0.0; $waitBudget=300.0;
+        if($auto) logLine('AUTO START version='.VERSION.' main_version='.$mainVersion.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; phases=legacy,children,parents ; parents=DRY-RUN ; persistence_wait_budget=300');
         if($auto) logLine('AUTO STATS BEFORE '.autoMetrics($r,$p['db']));
         foreach($modes as $mode) {
             $s=null;
@@ -432,11 +448,7 @@ function main(array $args): int {
             if($phaseLimit<=0){$overallStop='index limit';break;}
             if($phaseStart>=$deadline){$overallStop='time limit';break;}
             $phaseDeadline=$deadline;
-            if($auto && $mode==='legacy') {
-                $phaseLimit=min($phaseLimit,$legacy['limit']);
-                $phaseDeadline=min($deadline,$phaseStart+$legacy['seconds']);
-            }
-            $apply=$o['apply']; $sid=$p['sid'];
+            $apply=phaseApply($auto,$mode,$o['apply']); $sid=$p['sid'];
             $id=hash('sha256',json_encode(['scan-schema-1',$snapshot['tokens'],$root,$p,$run,$mode,$apply],JSON_THROW_ON_ERROR));
             $file=__DIR__.'/state/'.$mode.'-'.($apply?'apply':'dry').'.json';
             $cursor=$o['resume']?stateRead($file,$id,$o['reset'],$approved?previousIdentity($root,$p,$run,$mode,$apply,$snapshot):null):($o['cursor']??'0'); $initial=$cursor;
@@ -451,7 +463,27 @@ function main(array $args): int {
                     insist(sourceUnchanged($root,$snapshot) && (!$apply || compatibility($root,$snapshot)),'Source changed during run'); insist(configCheck($root)===$p,'Settings changed during run');
                     insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during run');
                     $persist=infoSection($r,'persistence');
-                    if(!empty($persist['rdb_bgsave_in_progress']) || !empty($persist['aof_rewrite_in_progress']) || !empty($persist['loading'])) {$stop='persistence busy';break;}
+                    if(persistenceBusy($persist)) {
+                        if(!$auto){$stop='persistence busy';break;}
+                        $waitStart=microtime(true);
+                        $waitDeadline=min($phaseDeadline,$waitStart+max(0.0,$waitBudget-$persistenceWait));
+                        logLine('WAIT mode='.$mode.' reason=persistence busy ; cursor='.$cursor);
+                        while(persistenceBusy($persist) && microtime(true)<$waitDeadline) {
+                            $sleep=min(5.0,max(0.0,$waitDeadline-microtime(true)));
+                            if($sleep<=0.0)break;
+                            usleep((int)ceil($sleep*1000000));
+                            insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during persistence wait');
+                            $persist=infoSection($r,'persistence');
+                        }
+                        $persistenceWait+=microtime(true)-$waitStart;
+                        if(persistenceBusy($persist)){$stop='persistence busy';break;}
+                        logLine('WAIT END mode='.$mode.' ; total_wait_sec='.number_format($persistenceWait,2,'.',''));
+                        // Revalidate all guards before processing the first page after the wait.
+                        insist(sourceUnchanged($root,$snapshot) && (!$apply || compatibility($root,$snapshot)),'Source changed during persistence wait');
+                        insist(configCheck($root)===$p,'Settings changed during persistence wait');
+                        insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during persistence wait');
+                        if(microtime(true)>=$phaseDeadline){$stop='time limit';break;}
+                    }
                 }
                 $page=$r->rawCommand('SCAN',$cursor,'MATCH',matchFor($sid,$mode),'COUNT','100');
                 insist(is_array($page) && count($page)===2 && is_array($page[1]),'SCAN failed');
@@ -509,13 +541,18 @@ function main(array $args): int {
             logLine('END stop='.$stop.' elapsed_sec='.number_format($elapsed,2,'.','').' next_cursor='.$cursor.' initial_cursor='.$initial.' run_id='.$run.' used_memory_after='.$after.' memory_delta_bytes='.($delta??'unknown').' | duration='.fmtDuration($elapsed).' ; memory='.fmtBytes($before).' -> '.fmtBytes($after).' ; delta='.fmtBytes($delta,true));
             $totalIndexes+=$s['indexes']; $finished[]=$mode.':'.$stop;
             $overallStop=$stop;
-            // Persistence busy stops the entire job rather than immediately attempting another scan.
-            if($stop==='persistence busy')break;
+            if($s['invalid']>0 || $s['large_skipped']>0)$attention=true;
+            // Do not move to a later phase until this cursor has reached zero.
+            if($auto && $stop!=='completed')break;
         }
-        if($auto) logLine('AUTO END stop='.$overallStop.' ; indexes='.fmtCount($totalIndexes).' ; duration='.fmtDuration(microtime(true)-$start).' ; phases='.implode(', ',$finished));
-        if($auto) logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));
+        if($auto) {
+            $status=autoStatus($overallStop,$finished,$attention);
+            logLine('AUTO END stop='.$overallStop.' ; status='.$status.' ; indexes='.fmtCount($totalIndexes).' ; duration='.fmtDuration(microtime(true)-$start).' ; persistence_wait_sec='.number_format($persistenceWait,2,'.','').' ; phases='.implode(', ',$finished),$status!=='complete');
+            logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));
+            return $status==='complete'?0:3;
+        }
         return 0;
-    } catch(Throwable $e) { if(is_array($s)){logLine('PARTIAL SUMMARY '.fmtStats($s));logLine('PARTIAL '.json_encode($s));}logLine('ERROR: '.$e->getMessage(),true);if(($auto??false)&&$r instanceof Redis)logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));return 1; }
+    } catch(Throwable $e) { if(is_array($s)){logLine('PARTIAL SUMMARY '.fmtStats($s));logLine('PARTIAL '.json_encode($s));}logLine('ERROR: '.$e->getMessage(),true);if(($auto??false)&&$r instanceof Redis){logLine('AUTO END stop=error ; status=incomplete ; phases='.implode(', ',$finished??[]),true);logLine('AUTO STATS AFTER '.autoMetrics($r,$p['db']));}return 1; }
     finally{if(is_resource($lock))fclose($lock);}
 }
 if(PHP_SAPI!=='cli'){http_response_code(403);exit;}

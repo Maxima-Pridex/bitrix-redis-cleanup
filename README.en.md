@@ -24,7 +24,7 @@ Choose the installation directory (Enter = beside the installer), Bitrix documen
 
 To update from GitHub, run `bash install.sh` from the installed directory. Files are compared by SHA-256 and changes require confirmation. No GitHub Release is required. If the installer has changed, the downloaded installer takes over before planning the update. Newly introduced files are recovered from that same downloaded archive even if the old installer did not know their filenames. No second invocation or extra arguments are needed. The downloaded installer runs as root before plan confirmation, so update only from a trusted repository. Temporary files are cleaned up on exit. `config.json`, compatibility profile, logs and traversal state are preserved. For a local update, extract the archive separately and specify the previous installation directory.
 
-Updates retain the existing schedule without additional questions. The standard `children` job is migrated once to `auto` after compatibility validation and approval of the overall installation plan; before approving, ensure no old-format cache clients share the Redis database and SID. Existing `auto` and customized jobs remain unchanged. A previously disabled job stays disabled. The installer takes no arguments.
+Starting with 1.3.0, updates retain existing cron configuration unchanged, including commands, limits and customized schedules. A previously disabled job stays disabled. The installer prints a recommended weekly entry for existing installations; replace the intended entry manually after choosing a window outside backups and reboots. The installer takes no arguments.
 
 When migrating from 1.0.0, use the **new** installer from a downloaded archive for the first update, specifying the existing installation directory. The old installer cannot create the compatibility profile. The 1.0.0 cursor is migrated only if the original profile, settings and Redis process identity match; otherwise traversal restarts.
 
@@ -52,19 +52,20 @@ Before deletion, verify a current backup, diagnostic results (`invalid=0`, `remo
 |---|---|
 | `--apply` | Enable deletion |
 | `--resume` | Save and resume cursor |
+| `--reset` | With `--resume`: start traversal from zero |
 | `--limit=N` | Index limit (default 1000) |
 | `--seconds=N` | Time limit (default 60 s) |
 | `--root=PATH` | Alternate site root for a one-off check |
 | `--help` | All options |
 
-SCAN/SSCAN, small atomic batches, pauses and a single-run lock limit impact. Limits are checked at SCAN page boundaries. `next_cursor=0` means traversal is complete. A profile change or Redis restart may reset the cursor. Large sets are skipped. Unknown member formats stop deletion; RDB/AOF background persistence defers work.
+SCAN/SSCAN, small atomic batches, pauses and a single-run lock limit impact. Limits are checked at SCAN page boundaries. A completed traversal is marked by `stop=completed` and `next_cursor=0`. A profile change or Redis restart may reset the cursor. Large sets are skipped. Unknown member formats stop deletion; automatic mode waits for background RDB/AOF persistence for a bounded time, while manual modes defer work.
 
 ### Additional modes
 
 - `--mode=children` - v1.1 child indexes (default).
 - `--mode=parents` - references to missing child indexes.
 - `--mode=legacy` - known old v1 index sets (UNLINK).
-- `--mode=auto` - legacy followed by children within shared limits; never cleans parents.
+- `--mode=auto` - complete legacy traversal, then children, then read-only parent diagnostics, within shared limits.
 
 Legacy cleanup can run online after confirming the core uses v1.1 and no other v1 cache clients remain. Only persistent IL: sets of the known format and exact SID are eligible. UNLINK frees memory asynchronously; the lazy-free queue may temporarily grow. Core compatibility checks are mandatory.
 
@@ -85,13 +86,30 @@ Clean parents after children. Other formats, version keys, BL, internal queues a
 
 ## Cron and logging
 
-On first installation, the installer offers daily cleanup and a start time (02:15 by default, server timezone). Choose a time outside backups. Updates retain the schedule. To change or disable the job, edit `/etc/cron.d/bitrix-redis-cleanup` manually.
+On first installation, the installer offers one weekly Sunday job (02:15 by default, server timezone). Choose a time outside backups, reboots and other heavy operations. Updates do not change existing schedules. To migrate, change or disable the job, edit `/etc/cron.d/bitrix-redis-cleanup` manually; do not add a second job alongside the old one.
 
-`/etc/cron.d/bitrix-redis-cleanup` runs combined cleanup (`--mode=auto`) after general approval of automatic cleanup, provided no v1 clients share the same Redis database and SID. The standard children-only job is migrated as part of the approved update plan; customized jobs are retained. Shared internal limits are 30 minutes or 500,000 indexes. The combined job gives legacy up to five minutes and 50,000 indexes (at most one sixth of the time and one tenth of the index budget), then children receives the remaining budget. Limits are checked at SCAN page boundaries and may be slightly exceeded. Mode-specific cursors survive updates. Background persistence or errors prevent the next phase. After a full legacy traversal, the next pass starts at zero, even when no old keys were found. Normal termination of each phase logs the reason and cursor; `AUTO END` records the combined result. GNU timeout is an emergency guard at 32 minutes, followed by up to 15 seconds before forced termination. Its signal is reported to cron STDERR; a final PHP log entry is not guaranteed after forced termination.
+Automatic mode (`--mode=auto`) with `--apply` requires confirmation that no v1 clients share the same Redis database and SID. Starting in 1.3.0, legacy has no separate cap: all phases use one shared time and index budget in order. Legacy and children perform deletion; parents is always read-only, even with `--apply --maintenance`. Without `--apply` all three phases are diagnostic. Each phase must finish its traversal before the next one starts. During RDB/AOF persistence or Redis loading, the job waits in intervals of up to five seconds, for at most 300 seconds in total and within the overall time limit; it revalidates compatibility, settings and Redis process identity before continuing. If the waiting budget is exhausted, later phases are not started.
 
-`bitrix_redis_cleanup.log` is stored beside the utility. Starting in 1.2.5, `/etc/logrotate.d/bitrix-redis-cleanup` rotates it monthly, retaining 12 archives with gzip (the newest rotated log is compressed on the following rotation). A historical `.log.1` is preserved; the internal 5 MiB rotation has been removed. The log records the mode, counters, progress every five minutes, duration, Redis memory and termination reason. `stop=time limit` and `stop=index limit` are normal; `stop=persistence busy` means deferred work; `ERROR` indicates a failure. Errors also go to STDERR. Check the log after Bitrix updates.
+Recommended weekly arguments: `--mode=auto --apply --resume --reset --limit=10000000 --seconds=10800`. Three hours and 10 million indexes are shared safety ceilings, not mandatory work quotas. Limits are checked at SCAN page boundaries and may be slightly exceeded. Each scheduled run starts every phase from zero (`--reset`), regardless of saved cursors. After an incomplete automatic run, repeat it with `--reset` in a suitable maintenance window. Manual-mode cursors remain independent by mode and dry-run/apply, survive updates and are valid only with a matching profile and Redis process identity. GNU timeout is an emergency guard at 3 hours 2 minutes, followed by up to 15 seconds before forced termination.
 
-### Daily statistics (1.2.5)
+Example of a full one-off maintenance run (only after compatibility, current backup, diagnostics and the absence of v1 clients have been confirmed):
+
+```bash
+runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=auto --apply --resume --reset --limit=10000000 --seconds=10800
+```
+
+Omit `--apply` for a full diagnostic traversal. Each phase records an `END` reason and cursor. `AUTO END` reports status, finished phases, cumulative persistence waiting time and duration:
+
+- `status=complete` (exit 0) - all three traversals completed with no invalid members or skipped large sets;
+- `status=incomplete` (exit 3 on normal termination) - at least one phase did not complete;
+- `status=attention` (exit 3) - traversals completed but invalid members or skipped large sets require review;
+- error (exit 1) - deletion stopped; exit 2 is reserved for the compatibility check.
+
+`legacy_unlinked` and `removed` count actual deletions; `absent` in parents mode counts observed references to missing child indexes. Online parent diagnostics reflect the state at each individual check and do not authorize deletion. SCAN is not a point-in-time database snapshot: keys created or changed during traversal may require another check. Forced termination does not guarantee a final PHP log entry.
+
+`bitrix_redis_cleanup.log` is stored beside the utility. Starting in 1.2.5, `/etc/logrotate.d/bitrix-redis-cleanup` rotates it monthly, retaining 12 archives with gzip (the newest rotated log is compressed on the following rotation). A historical `.log.1` is preserved; the internal 5 MiB rotation has been removed. The log records the mode, counters, progress every five minutes, duration, Redis memory and termination reason. `stop=time limit` and `stop=index limit` indicate a reached limit; `stop=persistence busy` means deferred work; `ERROR` indicates a failure. In automatic mode, incomplete or review-required runs are also reported to STDERR. Errors also go to STDERR. Check the log after Bitrix updates.
+
+### Per-run statistics (since 1.2.5)
 
 With `--mode=auto`, `AUTO STATS BEFORE` and `AUTO STATS AFTER` are logged immediately before and after cleanup (also after an error when a Redis connection is available). Fields are machine-readable `name=value` pairs. Memory values are in **bytes**. `pswpin` and `pswpout` are cumulative counts of swapped pages, not bytes; compare their differences to assess activity.
 
@@ -102,7 +120,7 @@ With `--mode=auto`, `AUTO STATS BEFORE` and `AUTO STATS AFTER` are logged immedi
 
 Missing SWAP or ZRAM is normal: sizes and usage are `0`, `zram_enabled=0`. Unavailable values are `N/A` and never interrupt cleanup. ZRAM is measured through `/sys/block/zram*/mm_stat` and `disksize`, without requiring the `zramctl` command. Site activity can affect these values independently of cleanup.
 
-For recent daily summaries:
+For recent summaries:
 
 ```bash
 grep -E 'AUTO (START|END|STATS)' /usr/scripts/bitrix_redis_cleanup/bitrix_redis_cleanup.log | tail -28
