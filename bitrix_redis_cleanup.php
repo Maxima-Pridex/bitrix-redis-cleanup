@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Standalone CLI; never bootstrap Bitrix or modify its configuration.
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const CURRENT_FORMAT = 'v1.1';
 const LEGACY_FORMAT = 'v1';
 // Reviewed bootstrap profile. Only this profile can seed local token fingerprints.
@@ -95,6 +95,29 @@ function phaseModes(string $mode): array { return $mode==='auto'?['legacy','chil
 function phaseApply(bool $auto,string $mode,bool $requested): bool {
     // Never delete parent references in automatic mode, even with --maintenance.
     return $requested && !($auto && $mode==='parents');
+}
+// The scheduler pins the approved profile and Redis process across separate invocations.
+function scheduledGuard(Redis $r, array $p, string $run, array $o, array $snapshot): bool {
+    $expected=getenv('BRC_RUN_ID');
+    if($expected===false) return false;
+    insist($expected===$run && $p['host']===getenv('BRC_SOCKET'),'Scheduled Redis target changed');
+    $profile=hash('sha256',json_encode([$p,$snapshot['tokens']],JSON_THROW_ON_ERROR));
+    $pinned=getenv('BRC_PROFILE');
+    if($pinned!==false) insist($pinned===$profile,'Scheduled cache profile changed');
+    if($o['check']) echo 'BRC_PROFILE='.$profile.PHP_EOL;
+    $offline=$o['mode']==='parents' && $o['apply'];
+    if($offline) {
+        insist($pinned!==false && $o['maintenance'],'Missing scheduled profile');
+        checkExclusiveClient($r);
+    }
+    return $offline;
+}
+function checkExclusiveClient(Redis $r): void {
+    // Also detect a short-lived connection which closed between polls.
+    $count=infoSection($r,'clients')['connected_clients']??null;
+    $total=infoSection($r,'stats')['total_connections_received']??null;
+    insist((int)$count===1 && $total!==null && (string)$total===getenv('BRC_CONNECTIONS'),
+        'Unexpected Redis client during offline maintenance');
 }
 function persistenceBusy(array $info): bool {
     return !empty($info['rdb_bgsave_in_progress']) || !empty($info['aof_rewrite_in_progress']) || !empty($info['loading']);
@@ -403,7 +426,7 @@ function stateReadTestMigration(): bool {
 }
 function help(): void {
     echo <<<'HELP'
-bitrix-redis-cleanup 1.3.0
+bitrix-redis-cleanup 1.4.0
 php bitrix_redis_cleanup.php [--root=/home/bitrix/www] [--mode=children|parents|legacy|auto]
   [--apply] [--maintenance] [--limit=1000] [--seconds=60]
   [--resume [--reset] | --cursor=0] [--pause-us=1000] [--page-pause-us=20000]
@@ -434,6 +457,7 @@ function main(array $args): int {
         if(!$approved) {logLine('WARNING: source not approved; known-format diagnostics only',true); insist(!$o['apply'],'Deletion blocked until source compatibility is reviewed');}
         $p=configCheck($root); $r=connectProfile($p); $d=decoder($p);
         $run=infoSection($r,'server')['run_id']??null; insist(is_string($run) && $run!=='','Redis run_id unavailable');
+        $offline=scheduledGuard($r,$p,$run,$o,$snapshot);
         if($o['check']) {logLine('CHECK '.($approved?'OK':'DIAGNOSTICS ONLY').' version='.VERSION.' main_version='.$mainVersion.' format='.($snapshot['format']??'unknown').' sid='.$p['sid'].' session_prefix='.$p['session_prefix'].' db='.$p['db'].' serializer='.$p['serializer'].' compression='.$p['compression'].' redis='.(infoSection($r,'server')['redis_version']??'unknown').' phpredis='.phpversion('redis').' run_id='.$run);return $approved?0:2;}
         $auto=$o['mode']==='auto';
         $modes=phaseModes($o['mode']);
@@ -441,6 +465,7 @@ function main(array $args): int {
         $attention=false; $persistenceWait=0.0; $waitBudget=300.0;
         if($auto) logLine('AUTO START version='.VERSION.' main_version='.$mainVersion.' '.($o['apply']?'APPLY':'DRY-RUN').' total_limit='.fmtCount($o['limit']).' ; total_seconds='.$o['seconds'].' ; phases=legacy,children,parents ; parents=DRY-RUN ; persistence_wait_budget=300');
         if($auto) logLine('AUTO STATS BEFORE '.autoMetrics($r,$p['db']));
+        $report=[];
         foreach($modes as $mode) {
             $s=null;
             $phaseStart=$auto?microtime(true):$start;
@@ -464,7 +489,7 @@ function main(array $args): int {
                     insist((infoSection($r,'server')['run_id']??null)===$run,'Redis restarted during run');
                     $persist=infoSection($r,'persistence');
                     if(persistenceBusy($persist)) {
-                        if(!$auto){$stop='persistence busy';break;}
+                        if(!$auto && !$offline){$stop='persistence busy';break;}
                         $waitStart=microtime(true);
                         $waitDeadline=min($phaseDeadline,$waitStart+max(0.0,$waitBudget-$persistenceWait));
                         logLine('WAIT mode='.$mode.' reason=persistence busy ; cursor='.$cursor);
@@ -485,6 +510,7 @@ function main(array $args): int {
                         if(microtime(true)>=$phaseDeadline){$stop='time limit';break;}
                     }
                 }
+                if($offline) checkExclusiveClient($r);
                 $page=$r->rawCommand('SCAN',$cursor,'MATCH',matchFor($sid,$mode),'COUNT','100');
                 insist(is_array($page) && count($page)===2 && is_array($page[1]),'SCAN failed');
                 foreach($page[1] as $key) {
@@ -539,11 +565,16 @@ function main(array $args): int {
             logLine('SUMMARY '.fmtStats($s));
             logLine(json_encode($s,JSON_THROW_ON_ERROR));
             logLine('END stop='.$stop.' elapsed_sec='.number_format($elapsed,2,'.','').' next_cursor='.$cursor.' initial_cursor='.$initial.' run_id='.$run.' used_memory_after='.$after.' memory_delta_bytes='.($delta??'unknown').' | duration='.fmtDuration($elapsed).' ; memory='.fmtBytes($before).' -> '.fmtBytes($after).' ; delta='.fmtBytes($delta,true));
+            $report[$mode]=['apply'=>$apply,'stop'=>$stop,'cursor'=>$cursor,'stats'=>$s];
             $totalIndexes+=$s['indexes']; $finished[]=$mode.':'.$stop;
             $overallStop=$stop;
             if($s['invalid']>0 || $s['large_skipped']>0)$attention=true;
             // Do not move to a later phase until this cursor has reached zero.
             if($auto && $stop!=='completed')break;
+        }
+        if($offline) checkExclusiveClient($r);
+        if(getenv('BRC_RUN_ID')!==false) {
+            echo 'BRC_RESULT='.json_encode($report,JSON_THROW_ON_ERROR).PHP_EOL;
         }
         if($auto) {
             $status=autoStatus($overallStop,$finished,$attention);

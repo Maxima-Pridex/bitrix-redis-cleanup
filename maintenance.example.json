@@ -1,0 +1,10 @@
+{
+    "enabled": false,
+    "threshold": 1000000,
+    "socket": "/tmp/redis.sock",
+    "redis_unit": "redis.service",
+    "services": ["crond.service", "nginx.service", "httpd.service", "push-server.service"],
+    "window_start": "07:00",
+    "window_end": "10:00",
+    "offline_seconds": 5400
+}

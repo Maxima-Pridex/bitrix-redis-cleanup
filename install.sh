@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 022
 [[ $EUID -eq 0 ]] || { echo 'Run install.sh as root.' >&2; exit 1; }
 ScriptDir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-Files=(bitrix_redis_cleanup.php install.sh README.md README.en.md LICENSE .gitignore logrotate.conf)
+Files=(bitrix_redis_cleanup.php install.sh README.md README.en.md LICENSE .gitignore logrotate.conf weekly.py maintenance.example.json bitrix-redis-cleanup.service.in bitrix-redis-cleanup.timer)
 CronFile=/etc/cron.d/bitrix-redis-cleanup
 LogrotateFile=/etc/logrotate.d/bitrix-redis-cleanup
 TempDir=''; Staged=(); CronTmp=''; LogrotateTmp=''
@@ -127,6 +127,7 @@ for name in "${Files[@]}"; do
     else printf '  UNCHANGED  %s\n' "$name"; fi
 done
 # Plan any cron change before the common installation confirmation.
+TimerFile=/etc/systemd/system/bitrix-redis-cleanup.timer
 CronPlan=none; CronEntry=''
 if [[ -e "$CronFile" || -L "$CronFile" ]]; then
     [[ -f "$CronFile" && ! -L "$CronFile" && $(stat -c %u -- "$CronFile") == 0 && $(stat -c %h -- "$CronFile") == 1 ]] || error 'Unsafe cron file'
@@ -137,11 +138,14 @@ if [[ -e "$CronFile" || -L "$CronFile" ]]; then
         {for(i=7;i<=NF;i++) if($i==script){print;break}}
     ' "$CronFile")
     CronPlan=retain
+elif [[ -e "$TimerFile" ]]; then
+    CronPlan=timer
 elif [[ "$ExistingInstall" == no ]]; then
     CronPlan=new
 fi
 printf '\n'
 case "$CronPlan" in
+    timer) echo 'Systemd timer file present. Its settings and enablement will be preserved.';;
     retain) echo 'Cron: existing configuration will be retained without changes. Review the weekly schedule and budgets after updating.';;
     new) echo 'Cron: new installation; automatic cleanup will be offered after compatibility validation.';;
     none) echo 'Cron: no managed job found; automatic cleanup will remain disabled.';;
@@ -171,6 +175,10 @@ if ! logrotate -d "$LogrotatePreview" >/dev/null 2>&1; then
 fi
 rm -f -- "$LogrotatePreview"
 printf '\nRuntime: config.json, compatibility.json, state/, logs (existing contents preserved).\n\n'
+# Do not replace the recovery program during a scheduled run.
+exec 8>/run/bitrix-redis-cleanup.lock
+flock -n 8 || error 'Scheduled maintenance or another install is running'
+[[ ! -e /var/lib/bitrix-redis-cleanup/pending.json ]] || error 'Service recovery pending'
 ask 'Apply the planned installation/update?' || { echo 'Cancelled.'; exit 0; }
 mkdir -p -- "$InstallDir"; verify_path "$InstallDir"; chmod 755 -- "$InstallDir"
 runuser -u "$RunUser" -- test -x "$InstallDir" || error "User $RunUser cannot access installation directory: $InstallDir (check parent permissions or choose another path)"
@@ -256,7 +264,7 @@ case "$CronPlan" in
         echo "Existing cron retained: $CronFile"
         [[ -z "$CronEntry" ]] || printf '%s\n' "$CronEntry"
         if [[ -n "$CronEntry" ]]; then
-            echo 'Recommended weekly schedule for 1.3.0 (adjust time to avoid backups/reboots; replace only the intended managed job):'
+            echo 'Recommended weekly schedule for 1.4.0 (adjust time to avoid backups/reboots; replace only the intended managed job):'
             printf '15 2 * * 0 %s %s --verbose --kill-after=15s 10920s %s %s/bitrix_redis_cleanup.php --root=%s --mode=auto --apply --resume --reset --limit=10000000 --seconds=10800 >/dev/null\n' "$RunUser" "$TimeoutBin" "$PHPBin" "$InstallDir" "$BitrixRoot"
         fi
         ;;
@@ -268,6 +276,7 @@ case "$CronPlan" in
             write_new_cron "$schedule"
         else echo 'Cron unchanged.'; fi
         ;;
+    timer) echo 'Existing timer preserved. Check systemctl list-timers bitrix-redis-cleanup.timer.';;
     none) echo 'No managed cron job found. Automatic cleanup remains disabled.';;
 esac
 if [[ -f "$CronFile" ]] && command -v systemctl >/dev/null && ! systemctl is-active --quiet crond && ! systemctl is-active --quiet cron; then

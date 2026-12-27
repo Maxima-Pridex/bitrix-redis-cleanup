@@ -1,0 +1,12 @@
+# Managed by bitrix-redis-cleanup
+[Unit]
+Description=Sunday Bitrix Redis cleanup
+
+[Timer]
+OnCalendar=Sun *-*-* 07:00:00
+AccuracySec=1min
+Persistent=false
+Unit=bitrix-redis-cleanup.service
+
+[Install]
+WantedBy=timers.target

@@ -84,6 +84,42 @@ runuser -u bitrix -- php bitrix_redis_cleanup.php --mode=parents --apply --maint
 
 Clean parents after children. Other formats, version keys, BL, internal queues and sessions are not processed.
 
+## Weekly systemd maintenance (1.4.0)
+
+The regular installer preserves the scheduler. Switching to the optional timer is a separate step. The example ships with `enabled=false`, which controls offline parent deletion only. The timer always applies legacy and children cleanup. Before enabling the timer, run diagnostics and confirm that no v1 clients share this Redis database and SID.
+
+The timer runs on Sundays at 07:00 server time with no catch-up on boot. Keep the timer and the same-day Sunday window in `maintenance.json` aligned. The controller runs the regular `--mode=auto --apply` first. It uses only the result from that process. All phases must finish with zero cursors and no invalid members. Offline maintenance requires `parents.absent > threshold`. Equality skips downtime. Exit 3 is accepted only for complete scans with large sets skipped. Large sets remain untouched during offline maintenance.
+
+The controller requires Linux, systemd, Python 3.9+ at `/usr/bin/python3`, PHP CLI at `/usr/bin/php`, redis-cli, redis-check-rdb and a dedicated local systemd-managed Redis Unix socket. It verifies the socket against the Redis service MainPID. Site PHP runs as the configured runtime account. List **all** cache writers in `services`. Check agents, CLI jobs, containers and external writers. Prevent independent restarts. Process and connection checks help detect interference but cannot guarantee isolation. Even monitoring connections to Redis can abort offline cleanup. Keep parent deletion disabled if exclusive access cannot be arranged.
+
+Before stopping services the controller requires the entire offline budget (5400 seconds by default) plus five minutes for recovery. Otherwise it defers until the next weekly scan. The budget includes shutdown, backup and parent cleanup. Recovery can run beyond the window. Scheduled parent cleanup waits up to 300 seconds for Redis persistence within the budget. A timeout can leave a partial cleanup.
+
+For a new timer setup, run as root from the installed directory, only if the configuration and these units do not already exist:
+
+```bash
+install -m 0600 maintenance.example.json maintenance.json
+# Review socket, redis_unit, services, window and threshold. Set "enabled": true to opt in.
+vi maintenance.json
+/usr/bin/python3 -I -B weekly.py check
+```
+
+The check validates configuration, units, Redis, disk space and compatibility without cleanup or downtime. It does not test actual isolation or RDB recovery. After success, back up the existing cron entry outside /etc/cron.d and disable it. Check user crontabs too. Use one scheduler only. Then run in the same directory:
+
+```bash
+sed "s|@INSTALL_DIR@|$(pwd -P)|g" bitrix-redis-cleanup.service.in > /etc/systemd/system/bitrix-redis-cleanup.service
+install -m 0644 bitrix-redis-cleanup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now bitrix-redis-cleanup.timer
+systemctl list-timers bitrix-redis-cleanup.timer
+journalctl -u bitrix-redis-cleanup.service -n 80
+```
+
+Updates refresh the installed templates separately from live units under /etc/systemd/system. Compare them before replacement. The local maintenance.json is preserved. To turn off downtime, set `enabled=false`. To switch back to cron, run `systemctl disable --now bitrix-redis-cleanup.timer`, wait for any active maintenance to finish and restore the original cron file.
+
+Before each stop, the controller records the active units for recovery. It checks user processes and Redis connections after shutdown. Before parent deletion, a full RDB including all databases and sessions must pass redis-check-rdb with checksum verification. The private directory `/var/lib/bitrix-redis-cleanup` retains two verified parents-*.rdb files. Protect these sensitive snapshots. Redis data is never restored automatically. Disconnecting SSH does not interrupt the systemd job.
+
+Services restart in reverse order. A failed restart leaves pending.json for recovery. ExecStopPost retries restoration. After power loss or a repeated failure, review pending.json and run `/usr/bin/python3 -I -B weekly.py restore` as root from the installation directory. A pending recovery blocks further runs. Verify portal availability and login after maintenance. Run the offline suite from the source repository with `python3 -B -m unittest discover -s tests -v`.
+
 ## Cron and logging
 
 On first installation, the installer offers one weekly Sunday job (02:15 by default, server timezone). Choose a time outside backups, reboots and other heavy operations. Updates do not change existing schedules. To migrate, change or disable the job, edit `/etc/cron.d/bitrix-redis-cleanup` manually; do not add a second job alongside the old one.
